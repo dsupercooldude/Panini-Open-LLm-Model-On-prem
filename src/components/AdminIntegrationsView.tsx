@@ -39,11 +39,31 @@ import {
   KnowledgeGraphNodeV63,
 } from '../utils/engineLogic';
 import { listPaniniKnowledgeShards } from '../utils/multimodalSuite';
+import {
+  type Phase2IngestOutcome,
+  type Phase2OfflineErrorInfo,
+  MAX_PHASE2_UPLOAD_BYTES,
+  formatPhase2OfflineError,
+  sanitizeRagCollectionName,
+  validateRagIngestInput,
+} from '../utils/phase2RagRuntime';
 
 interface AdminIntegrationsViewProps {
   activeRole?: DocumentAclRole;
   userHandle?: string;
   isOnline?: boolean;
+  ragCollection?: string;
+  ragIngestLoading?: boolean;
+  ragIngestResult?: Phase2IngestOutcome | null;
+  ragIngestError?: Phase2OfflineErrorInfo | null;
+  onIngestPhase2Document?: (payload: {
+    title: string;
+    text?: string;
+    relativeFilePath?: string;
+    fileName?: string;
+    base64Content?: string;
+    collection?: string;
+  }) => Promise<{ ok: boolean; result?: Phase2IngestOutcome; error?: Phase2OfflineErrorInfo }>;
   onSendPromptToChat?: (prompt: string) => void;
 }
 
@@ -58,6 +78,11 @@ export const AdminIntegrationsView: React.FC<AdminIntegrationsViewProps> = ({
   activeRole = 'Admin',
   userHandle = 'dsupercooldude@gmail.com',
   isOnline = true,
+  ragCollection: externalRagCollection = 'panini_local_docs',
+  ragIngestLoading: externalRagLoading = false,
+  ragIngestResult: externalRagResult = null,
+  ragIngestError: externalRagError = null,
+  onIngestPhase2Document,
   onSendPromptToChat,
 }) => {
   const [activeTab, setActiveTab] = useState<IntegrationSubTab>('website_shards');
@@ -135,6 +160,13 @@ export const AdminIntegrationsView: React.FC<AdminIntegrationsViewProps> = ({
   );
   const [fileClassification, setFileClassification] =
     useState<DocumentClassificationLevel>('PUBLIC');
+  const [uploadedFileBase64, setUploadedFileBase64] = useState<string>('');
+  const [localRagLoading, setLocalRagLoading] = useState<boolean>(false);
+  const [localRagResult, setLocalRagResult] = useState<Phase2IngestOutcome | null>(null);
+  const [localRagError, setLocalRagError] = useState<Phase2OfflineErrorInfo | null>(null);
+  const effectiveRagLoading = externalRagLoading || localRagLoading;
+  const effectiveRagResult = localRagResult || externalRagResult;
+  const effectiveRagError = localRagError || externalRagError;
 
   // 4. Outbound & Inbound MCP Server + Agentic Sub-Agent Delegation State
   const [customMcpUri, setCustomMcpUri] = useState<string>(
@@ -403,10 +435,24 @@ export const AdminIntegrationsView: React.FC<AdminIntegrationsViewProps> = ({
     );
   };
 
-  // Handler 3: Upload / Ingest Flatfile or Office Document (.pdf, .pptx, .docx, .xlsx, .csv, .json, .md)
+  // Handler 3: Upload / Ingest Document via Phase 2 Docling + BAAI/bge-m3 + Qdrant
   const handleFileUploadInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setLocalRagError(null);
+    setLocalRagResult(null);
+
+    if (file.size > MAX_PHASE2_UPLOAD_BYTES) {
+      setLocalRagError({
+        code: 'FILE_TOO_LARGE',
+        message: `File "${file.name}" exceeds the ${(MAX_PHASE2_UPLOAD_BYTES / (1024 * 1024)).toFixed(0)} MB upload limit.`,
+        componentHint: 'Split or compress large files before indexing into Qdrant.',
+        setupCommands: [],
+        retryable: false,
+      });
+      return;
+    }
+
     setFileName(file.name);
     const ext = (file.name.split('.').pop() || '').toLowerCase();
     if (ext === 'pdf') setFileFormat('PDF (.pdf)');
@@ -423,10 +469,18 @@ export const AdminIntegrationsView: React.FC<AdminIntegrationsViewProps> = ({
       file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ')
     );
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        const printable = reader.result
+    const b64Reader = new FileReader();
+    b64Reader.onload = () => {
+      const result = typeof b64Reader.result === 'string' ? b64Reader.result : '';
+      const commaIdx = result.indexOf(',');
+      setUploadedFileBase64(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    b64Reader.readAsDataURL(file);
+
+    const textReader = new FileReader();
+    textReader.onload = () => {
+      if (typeof textReader.result === 'string') {
+        const printable = textReader.result
           .replace(/[^\x20-\x7E\r\n\t]/g, ' ')
           .replace(/\s+/g, ' ')
           .trim()
@@ -436,37 +490,107 @@ export const AdminIntegrationsView: React.FC<AdminIntegrationsViewProps> = ({
         }
       }
     };
-    reader.readAsText(file.slice(0, 16384));
+    textReader.readAsText(file.slice(0, 16384));
   };
 
   const handleIngestDocumentOrFlatfile = async () => {
-    const rec = ingestDocumentOrFlatfileToShardV58({
+    setLocalRagError(null);
+    setLocalRagResult(null);
+
+    const targetCollection = sanitizeRagCollectionName(externalRagCollection);
+    const titleToIndex = fileTopic.trim() || fileName.trim();
+    const validation = validateRagIngestInput({
+      title: titleToIndex,
+      text: uploadedFileBase64 ? undefined : fileContent,
       fileName,
-      fileFormat,
-      rawContentOrExcerpt: fileContent,
-      classification: fileClassification,
-      topicOverride: fileTopic,
+      base64Content: uploadedFileBase64 || undefined,
+      collection: targetCollection,
     });
-    try {
-      await fetch('/api/v58/integrations/ingest-file', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileName,
-          fileFormat,
-          rawContentOrExcerpt: fileContent,
-          classification: fileClassification,
-          topicOverride: fileTopic,
-          role: activeRole,
-        }),
+
+    if (!validation.valid) {
+      setLocalRagError({
+        code: 'INVALID_RAG_INGEST_INPUT',
+        message: validation.error || 'Invalid document input.',
+        componentHint: 'Verify filename extension and payload size before indexing.',
+        setupCommands: [],
+        retryable: false,
       });
-    } catch {
-      // Local state already updated
+      return;
     }
-    refreshSnapshot();
-    setStatusBanner(
-      `Parsed ${rec.fileName} (${rec.detectedFormat}) via ${rec.parserUsed} -> Knowledge Shard ${rec.ggufShardFile} (${rec.docIdGenerated}).`
-    );
+
+    setLocalRagLoading(true);
+    try {
+      let ingestResp: {
+        ok: boolean;
+        result?: Phase2IngestOutcome;
+        error?: Phase2OfflineErrorInfo;
+      };
+
+      if (onIngestPhase2Document) {
+        ingestResp = await onIngestPhase2Document({
+          title: validation.normalizedTitle,
+          text: uploadedFileBase64 ? undefined : fileContent,
+          fileName: validation.sanitizedFileName || fileName,
+          base64Content: uploadedFileBase64 || undefined,
+          collection: validation.collection,
+        });
+      } else {
+        const res = await fetch('/api/onprem/phase2/ingest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: validation.normalizedTitle,
+            text: uploadedFileBase64 ? undefined : fileContent,
+            fileName: validation.sanitizedFileName || fileName,
+            base64Content: uploadedFileBase64 || undefined,
+            collection: validation.collection,
+          }),
+        });
+        const body = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          code?: string;
+          error?: string;
+          result?: Phase2IngestOutcome;
+        };
+        if (!res.ok || !body?.ok || !body?.result) {
+          ingestResp = {
+            ok: false,
+            error: formatPhase2OfflineError(res.status, body, 'ingest'),
+          };
+        } else {
+          ingestResp = { ok: true, result: body.result };
+        }
+      }
+
+      if (!ingestResp.ok || !ingestResp.result) {
+        const err =
+          ingestResp.error ||
+          formatPhase2OfflineError(
+            503,
+            { error: 'rag-worker or Qdrant service is offline.' },
+            'ingest'
+          );
+        setLocalRagError(err);
+        setStatusBanner(`RAG Ingestion failed (${err.code}): ${err.message}`);
+        return;
+      }
+
+      setLocalRagResult(ingestResp.result);
+      const rec = ingestDocumentOrFlatfileToShardV58({
+        fileName,
+        fileFormat,
+        rawContentOrExcerpt: fileContent,
+        classification: fileClassification,
+        topicOverride: fileTopic,
+      });
+      setUploadedFileBase64('');
+      refreshSnapshot();
+      setStatusBanner(
+        `Indexed ${ingestResp.result.chunksIndexed} chunks from ${rec.fileName} via Docling + ${ingestResp.result.embeddingModel} into Qdrant "${ingestResp.result.collection}".`
+      );
+    } finally {
+      setLocalRagLoading(false);
+    }
   };
 
   // Handler 4A: Register Outbound MCP Server
@@ -1349,14 +1473,13 @@ export const AdminIntegrationsView: React.FC<AdminIntegrationsViewProps> = ({
           <div className="lg:col-span-5 bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
             <h3 className="text-sm font-bold text-white flex items-center gap-2">
               <FileSpreadsheet className="w-4 h-4 text-amber-400" />
-              Ingest Office Documents & Flatfiles → Knowledge Shard
+              Ingest Office Documents &amp; Flatfiles → Qdrant Vector Index
             </h3>
             <p className="text-xs text-slate-400">
-              Upload or paste structured data from{' '}
-              <code className="text-amber-300">.pdf, .pptx, .docx, .xlsx, .csv, .tsv, .json, .md</code>
-              . Automatically extracts tables & facts via{' '}
-              <code>PaddleOCR-v3</code> / <code>ECMA-376 OpenXML Parser</code> /{' '}
-              <code>openpyxl</code> and indexes them into local Knowledge Shards.
+              Upload or paste content from{' '}
+              <code className="text-amber-300">.pdf, .pptx, .docx, .xlsx, .csv, .tsv, .json, .md, .txt</code>
+              . Sent to <code className="text-sky-300">services/rag-worker</code> (Docling +{' '}
+              <code>BAAI/bge-m3</code> + Qdrant) for offline semantic indexing.
             </p>
 
             <div className="space-y-3">
@@ -1508,12 +1631,38 @@ export const AdminIntegrationsView: React.FC<AdminIntegrationsViewProps> = ({
               <button
                 type="button"
                 data-testid="ingest-flatfile-shard-btn"
+                disabled={effectiveRagLoading}
                 onClick={handleIngestDocumentOrFlatfile}
-                className="w-full py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-semibold text-xs flex items-center justify-center gap-2 shadow-md transition-all"
+                className="w-full py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-semibold text-xs flex items-center justify-center gap-2 shadow-md transition-all"
               >
                 <FileText className="w-4 h-4" />
-                Parse Document / Flatfile & Commit to Knowledge Shard
+                {effectiveRagLoading
+                  ? 'Indexing via Docling + BAAI/bge-m3...'
+                  : 'Index Document via Docling + BAAI/bge-m3 into Qdrant'}
               </button>
+
+              {effectiveRagError && (
+                <div
+                  role="alert"
+                  data-testid="admin-rag-ingest-error"
+                  className="p-3 rounded-xl border border-rose-500/45 bg-rose-950/30 text-rose-200 text-[11px] space-y-1"
+                >
+                  <div className="font-semibold text-rose-300">
+                    Offline RAG Error ({effectiveRagError.code}): {effectiveRagError.message}
+                  </div>
+                  <div className="text-[10px] text-rose-300/80">{effectiveRagError.componentHint}</div>
+                </div>
+              )}
+
+              {effectiveRagResult && (
+                <div
+                  data-testid="admin-rag-ingest-success"
+                  className="p-3 rounded-xl border border-emerald-500/45 bg-emerald-950/25 text-emerald-200 text-[11px]"
+                >
+                  Indexed <strong>{effectiveRagResult.chunksIndexed} chunks</strong> into Qdrant{' '}
+                  <code>{effectiveRagResult.collection}</code> via {effectiveRagResult.embeddingModel}.
+                </div>
+              )}
             </div>
           </div>
 

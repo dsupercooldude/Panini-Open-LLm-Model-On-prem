@@ -1,5 +1,7 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -10,8 +12,10 @@ import {
   FileText,
   Globe,
   Layers,
+  Loader2,
   Play,
   Presentation,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Terminal,
@@ -32,19 +36,10 @@ import {
   HybridKnowledgeAndMcpPipelineResultV57,
   DocumentAclRole,
   AsyncGenerationJobRecordV57,
-  AsyncJobKind,
   OtelLangfuseTraceWaterfallV57,
   UserFeedbackRatingV57,
   EvaluationObservabilityDashboardV57,
-  DynamicAccuracyTestSuiteReportV57,
-  submitAsyncGenerationJobV57,
-  advanceAsyncJobStatusV57,
-  getAsyncJobQueueSnapshotV57,
-  buildOtelLangfuseTraceWaterfallV57,
   recordUserMessageFeedbackV57,
-  getEvaluationObservabilityDashboardV57,
-  getApiAndSdkExplorerSnippetsV57,
-  generateDynamicRandomAccuracyUseCasesV57,
   generatePureLearningLedgerPdfBytes,
   runAutonomousCiCdSelfTestAndBugAudit,
   executeReGroundLoopV572,
@@ -1025,6 +1020,19 @@ export const EnterpriseGovernanceModal: React.FC<{
         'BUG-519 Fixed (Release v6.4-GA): Added browser-safe GGUF v3 binary/Modelfile/installer export (eliminating Node Buffer browser ReferenceErrors), added Terminal Tab Auto-Complete + INFO/DEBUG/VERBOSE output modes + /? Command Guides + Online Frontier Model Hub Menu (DeepSeek, Llama, GLM, MiMo, Kimi, Bonsai D3, Qwen), implemented Autonomous Self-Learning QLoRA Model Auto-Tuning, and promoted active release to v6.4-GA (SVN-r414.0-GA).',
       ],
     },
+    {
+      version: 'v6.5-GA' as const,
+      svn: 'SVN-r415.0-GA',
+      badge:
+        'CURRENT ACTIVE RELEASE · 8K 3D VOLUMETRIC IMAGE ENGINE + KNOWN-MODEL AUTO-KEY POLICY + CANONICAL HUGGINGFACE GGUF INGESTION',
+      title:
+        'Release v6.5-GA (SVN-r415.0-GA): 8K 3D Volumetric Raytraced Image Generator (7680x4320 PNG + 6-DoF Mesh), Platform Auto-Key Policy for Known Models (User Key Only for Unknown Custom Models), Canonical HuggingFace GGUF Ingestion URLs, Cross-App Ollama/vLLM Bridge, & Speculative Decoding Draft Generator',
+      summary:
+        'Deploys Release v6.5-GA (SVN-r415.0-GA) and resolves BUG-520: (1) Fixes 8K 3D image generation (`build8k3dVolumetricMasterImagePlateV65` + `POST /api/multimodal/image` + `POST /api/v65/image/8k-3d`) producing both a valid PNG binary (`89 50 4E 47`) and a 7680x4320 8K UHD 3D volumetric raytraced plate + 6-DoF mesh; (2) Enforces the Platform Auto-Key Policy (`resolvePlatformModelCredentialV65` & `registerModelWithAutoKeyPolicyV65`) so all known models (`Panini`, `DeepSeek`, `Llama`, `GLM`, `MiMo`, `Kimi`, `Bonsai D3`, `Qwen`, `Mistral`, `Gemma`, `Phi`, `OpenAI`, `Ollama`, `Flux`, `Wan`) have their API keys automatically populated by the platform and only unknown custom models require a user key; (3) Replaces all fake `models.panini.local` ingestion URLs with real canonical `https://huggingface.co/.../resolve/main/*.gguf` URLs; and (4) Enables all GGUF Export, Online Model Hub Menu, Terminal Exec, Self-Learning QLoRA Tuner, P2P Shard Mesh, and FIDO2 RBAC endpoints.',
+      bugsFixed: [
+        'BUG-520 Fixed (Release v6.5-GA): Fixed 8K 3D image generation failure (`build8k3dVolumetricMasterImagePlateV65`), replaced all fake `models.panini.local` model ingestion URLs with real canonical `https://huggingface.co/.../resolve/main/*.gguf` URLs, implemented auto-populated platform API keys for all known models (`resolvePlatformModelCredentialV65`) while requiring user keys only for unknown custom models, and restored full functionality across all GGUF export, terminal, self-learning, and multimodal endpoints.',
+      ],
+    },
   ];
 
   const qaScenarios = [
@@ -1637,8 +1645,8 @@ export const EnterpriseGovernanceModal: React.FC<{
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono text-[10px] font-bold">
-                        Local Scenario Library · SCN-{10001}..SCN-{10000 + effectiveScenarios.length}
+                      <span className="font-mono text-[11px] font-semibold text-emerald-400">
+                        Local Scenario Library · {effectiveScenarios.length} Saved Scenarios
                       </span>
                       <h3 className="text-sm font-bold text-white mt-1">
                         Scenarios saved in this workspace; entries do not update model weights
@@ -3294,15 +3302,122 @@ export const KnowledgePipelineAndMcpCardV57: React.FC<{
   );
 };
 
+interface TelemetryJobItem {
+  jobId: string;
+  jobType: string;
+  status: string;
+  vramEvicted?: boolean;
+  targetReplicaUrl?: string;
+  error?: string;
+  updatedAt?: string;
+  result?: Record<string, unknown>;
+}
+
+interface TelemetryContainerItem {
+  id: string;
+  serviceName: string;
+  status: 'online' | 'degraded' | 'unreachable';
+  latencyMs: number;
+  uptimeSeconds: number;
+  vramUsedMb: number | null;
+  vramTotalMb: number | null;
+  vramUtilizationPct: number | null;
+  detail: string;
+}
+
+interface EvalCheckItem {
+  id: string;
+  name: string;
+  passed: boolean;
+  latencyMs: number;
+  detail: string;
+}
+
+interface EvalRunItem {
+  evalId: string;
+  targetModel?: string;
+  accuracyPct: number;
+  passedChecks: number;
+  totalChecks: number;
+  avgLatencyMs?: number;
+  durationMs?: number;
+  createdAt: string;
+  checks: EvalCheckItem[];
+}
+
+interface TelemetrySummarySnapshot {
+  totalGpuJobs: number;
+  completedGpuJobs: number;
+  failedGpuJobs: number;
+  runningGpuJobs: number;
+  loraTrainJobsCount: number;
+  ggufExportJobsCount: number;
+  avgJobDurationMs: number;
+  evalRunsCount?: number;
+  latestEval?: EvalRunItem | null;
+  lastEvalAccuracyPct?: number | null;
+  lastEvalPassedChecks?: number;
+  lastEvalTotalChecks?: number;
+}
+
+const PHASE_ONPREM_API_SNIPPETS: Array<{
+  sdkId: 'curl' | 'typescript' | 'python';
+  label: string;
+  endpointPath: string;
+  description: string;
+  code: string;
+}> = [
+  {
+    sdkId: 'curl',
+    label: 'cURL',
+    endpointPath: '/api/onprem/phase1/chat · /api/onprem/phase4/train · /api/onprem/phase4/eval',
+    description: 'Zero-paid local Ollama SSE streaming, LoRA fine-tuning, and live cluster verification',
+    code: `# Phase 1 streaming chat via local Ollama
+curl -N -X POST http://localhost:3000/api/onprem/phase1/chat \\
+  -H "Content-Type: application/json" \\
+  -d '{"feature":"coding","messages":[{"role":"user","content":"Implement binary search in Rust"}]}'
+
+# Phase 4 LoRA fine-tuning + live cluster eval
+curl -X POST http://localhost:3000/api/onprem/phase4/eval`,
+  },
+  {
+    sdkId: 'typescript',
+    label: 'TypeScript',
+    endpointPath: '/api/onprem/phase4/train · /api/onprem/phase4/export-gguf',
+    description: 'Submit LoRA training, poll real SQLite progress, and export quantized GGUF to Ollama',
+    code: `const trainRes = await fetch('/api/onprem/phase4/train', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    baseModel: 'Qwen/Qwen2.5-Coder-7B-Instruct',
+    outputName: 'panini-coder-lora-v1',
+    loraRank: 16,
+    epochs: 2,
+    quantization: 'Q4_K_M',
+    dataset: [{ instruction: 'Summarize VRAM eviction', output: 'Send keep_alive: 0 before ComfyUI.' }],
+  }),
+});
+const { job } = await trainRes.json();`,
+  },
+  {
+    sdkId: 'python',
+    label: 'Python',
+    endpointPath: '/api/onprem/phase2/research · /api/onprem/phase4/telemetry',
+    description: 'Query local Docling/Qdrant RAG with BAAI/bge-reranker-v2-m3 and inspect SQLite telemetry',
+    code: `import requests
+
+research = requests.post("http://localhost:3000/api/onprem/phase2/research", json={
+    "query": "Summarize zero-trust enclave constraints",
+    "topK": 4,
+}).json()
+
+telemetry = requests.get("http://localhost:3000/api/onprem/phase4/telemetry").json()
+print(telemetry["summary"]["completedGpuJobs"], telemetry["summary"].get("latestEval"))`,
+  },
+];
+
 // ============================================================================
-// PHASE 3 (v5.7-GA) KISS COMPONENT:
-// 1. Per-Message User Feedback Bar (Thumbs Up, Thumbs Down, Flag Hallucination)
-// 2. OpenTelemetry / Langfuse 6-Span Waterfall Inspector (Latency + Tokens + Cost)
-// 3. Asynchronous Job Queue (/api/jobs/submit, JOB-900XX) with vLLM/SGLang/TensorRT-LLM,
-//    Kubernetes GPU Autoscaling, Rate-Limiting & Circuit-Breaker Fallback Telemetry
-// 4. Evaluation Dashboard (Accuracy, Hallucination Rate, Tool Success, 99.95% SLA)
-//    + Dynamic Random Use-Case & Data Accuracy Scenario Generator
-// 5. API & SDK Explorer (cURL, TypeScript, Python)
+// REAL SQLITE TELEMETRY, CONTAINER VRAM HEALTH & CLUSTER EVALUATION INSPECTOR
 // ============================================================================
 export const Phase3ProductionArchitectureCardV57: React.FC<{
   messageId: string;
@@ -3321,10 +3436,7 @@ export const Phase3ProductionArchitectureCardV57: React.FC<{
 }> = ({
   messageId,
   referenceId = 'REF-1042',
-  promptText = 'Enterprise production synthesis & OpenXML .pptx verification',
-  activeRole = 'Analyst',
-  initialOtelTrace,
-  initialAsyncJob,
+  promptText = 'On-premises cluster synthesis & telemetry',
   initialFeedback,
   onFeedbackRecorded,
   isDark = true,
@@ -3332,88 +3444,136 @@ export const Phase3ProductionArchitectureCardV57: React.FC<{
 }) => {
   const [isExpanded, setIsExpanded] = useState<boolean>(defaultExpanded);
   const [activeTab, setActiveTab] = useState<
-    'otel_waterfall' | 'async_queue' | 'evals_and_accuracy' | 'api_sdk'
-  >('otel_waterfall');
-
-  const [otelTrace, setOtelTrace] = useState<OtelLangfuseTraceWaterfallV57>(
-    () =>
-      initialOtelTrace ||
-      buildOtelLangfuseTraceWaterfallV57(promptText, activeRole, 'panini-400b-moe', 0)
-  );
-  const [reGroundBannerText, setReGroundBannerText] = useState<string>('');
-
-  const handleSimulateHighLogitVariance = () => {
-    const spiked = buildOtelLangfuseTraceWaterfallV57(
-      promptText,
-      activeRole,
-      'panini-400b-moe',
-      0,
-      { simulateHighLogitVariance: true }
-    );
-    setOtelTrace(spiked);
-    setReGroundBannerText(
-      `Flagged High Logit Variance: σ²=${spiked.internalLogitVariance} > ${spiked.logitVarianceThreshold} threshold (Confidence ${spiked.hallucinationConfidenceScorePct}%). Re-Ground Loop required.`
-    );
-  };
-
-  const handleTriggerOtelReGround = async () => {
-    const reGrounded = executeReGroundLoopV572(promptText, promptText);
-    const updatedTrace = buildOtelLangfuseTraceWaterfallV57(
-      promptText,
-      activeRole,
-      'panini-400b-moe',
-      0,
-      { reGroundExecuted: true }
-    );
-    setOtelTrace(updatedTrace);
-    setReGroundBannerText(reGrounded.reGroundLoopSummary);
-    try {
-      await fetch('/api/v57/reground', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rawOutput: promptText, prompt: promptText, role: activeRole }),
-      });
-    } catch {
-      // Deterministic Re-Ground state already updated locally
-    }
-  };
-
-  const [queueJobs, setQueueJobs] = useState<AsyncGenerationJobRecordV57[]>(() => {
-    const snap = getAsyncJobQueueSnapshotV57();
-    if (initialAsyncJob && !snap.some((j) => j.jobId === initialAsyncJob.jobId)) {
-      return [initialAsyncJob, ...snap];
-    }
-    return snap;
-  });
-
-  const [selectedJobKind, setSelectedJobKind] = useState<AsyncJobKind>('pptx_document_pack');
-  const [latestJobToast, setLatestJobToast] = useState<string>(
-    initialAsyncJob
-      ? initialAsyncJob.notificationBanner
-      : `Ready: ${queueJobs[0]?.jobId || 'JOB-90013'} (${queueJobs[0]?.status || 'COMPLETED'})`
-  );
+    'cluster_health' | 'sqlite_jobs' | 'live_evals' | 'api_sdk'
+  >('cluster_health');
 
   const [selectedFeedback, setSelectedFeedback] = useState<UserFeedbackRatingV57 | undefined>(
     initialFeedback
   );
-  const [evalDashboard, setEvalDashboard] = useState<EvaluationObservabilityDashboardV57>(() =>
-    getEvaluationObservabilityDashboardV57()
-  );
+  const [feedbackCounts, setFeedbackCounts] = useState({
+    thumbsUp: initialFeedback === 'thumbs_up' ? 1 : 0,
+    thumbsDown: initialFeedback === 'thumbs_down' ? 1 : 0,
+    flagged: initialFeedback === 'flag_hallucination' ? 1 : 0,
+  });
 
-  const [accuracyReport, setAccuracyReport] = useState<DynamicAccuracyTestSuiteReportV57>(() =>
-    generateDynamicRandomAccuracyUseCasesV57(407)
-  );
+  const [summary, setSummary] = useState<TelemetrySummarySnapshot | null>(null);
+  const [recentJobs, setRecentJobs] = useState<TelemetryJobItem[]>([]);
+  const [recentEvals, setRecentEvals] = useState<EvalRunItem[]>([]);
+  const [containers, setContainers] = useState<TelemetryContainerItem[]>([]);
+  const [diagnosticsMeta, setDiagnosticsMeta] = useState<{
+    onlineCount: number;
+    totalCount: number;
+    avgLatencyMs: number;
+    hostGpuName?: string;
+    hostVramUtilizationPct: number | null;
+  } | null>(null);
 
+  const [isLoadingTelemetry, setIsLoadingTelemetry] = useState(false);
+  const [isRunningEval, setIsRunningEval] = useState(false);
+  const [telemetryError, setTelemetryError] = useState<string | null>(null);
   const [activeSdkLang, setActiveSdkLang] = useState<'curl' | 'typescript' | 'python'>('curl');
-  const [copiedSdk, setCopiedSdk] = useState<boolean>(false);
+  const [copiedSdk, setCopiedSdk] = useState(false);
 
-  const sdkSnippets = getApiAndSdkExplorerSnippetsV57(activeRole);
-  const currentSdk = sdkSnippets.find((s) => s.sdkId === activeSdkLang) || sdkSnippets[0];
+  const loadLiveTelemetry = useCallback(async () => {
+    setIsLoadingTelemetry(true);
+    setTelemetryError(null);
+    try {
+      const [teleRes, diagRes] = await Promise.all([
+        fetch('/api/onprem/phase4/telemetry'),
+        fetch('/api/onprem/diagnostics'),
+      ]);
+
+      if (teleRes.ok) {
+        const teleData = (await teleRes.json()) as {
+          ok?: boolean;
+          summary?: TelemetrySummarySnapshot;
+          jobs?: TelemetryJobItem[];
+          evalRuns?: EvalRunItem[];
+          recentJobs?: TelemetryJobItem[];
+          recentEvalRuns?: EvalRunItem[];
+        };
+        if (teleData.summary) setSummary(teleData.summary);
+        const resolvedJobs = teleData.jobs ?? teleData.recentJobs;
+        const resolvedEvals = teleData.evalRuns ?? teleData.recentEvalRuns;
+        if (Array.isArray(resolvedJobs)) setRecentJobs(resolvedJobs);
+        if (Array.isArray(resolvedEvals)) setRecentEvals(resolvedEvals);
+      } else {
+        setTelemetryError(`Telemetry endpoint returned HTTP ${teleRes.status}.`);
+      }
+
+      if (diagRes.ok) {
+        const diagData = (await diagRes.json()) as {
+          ok?: boolean;
+          diagnostics?: {
+            onlineCount: number;
+            totalCount: number;
+            avgLatencyMs: number;
+            hostGpuName?: string;
+            hostVramUtilizationPct: number | null;
+            containers: TelemetryContainerItem[];
+          };
+        };
+        if (diagData.diagnostics) {
+          setContainers(diagData.diagnostics.containers || []);
+          setDiagnosticsMeta({
+            onlineCount: diagData.diagnostics.onlineCount,
+            totalCount: diagData.diagnostics.totalCount,
+            avgLatencyMs: diagData.diagnostics.avgLatencyMs,
+            hostGpuName: diagData.diagnostics.hostGpuName,
+            hostVramUtilizationPct: diagData.diagnostics.hostVramUtilizationPct,
+          });
+        }
+      }
+    } catch (err) {
+      setTelemetryError(
+        err instanceof Error ? err.message : 'Unable to load SQLite telemetry or diagnostics.'
+      );
+    } finally {
+      setIsLoadingTelemetry(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isExpanded) {
+      void loadLiveTelemetry();
+    }
+  }, [isExpanded, loadLiveTelemetry]);
+
+  const handleRunLiveEvaluation = async () => {
+    setIsRunningEval(true);
+    setTelemetryError(null);
+    setIsExpanded(true);
+    setActiveTab('live_evals');
+    try {
+      const res = await fetch('/api/onprem/phase4/eval', { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        evalRun?: EvalRunItem;
+        error?: string;
+      };
+      if (!res.ok || !data.evalRun) {
+        throw new Error(data.error || `Live evaluation failed (${res.status}).`);
+      }
+      setRecentEvals((prev) => [data.evalRun!, ...prev.slice(0, 9)]);
+      await loadLiveTelemetry();
+    } catch (err) {
+      setTelemetryError(
+        err instanceof Error ? err.message : 'Unable to execute live cluster evaluation.'
+      );
+    } finally {
+      setIsRunningEval(false);
+    }
+  };
 
   const handleFeedbackClick = async (rating: UserFeedbackRatingV57) => {
+    const previous = selectedFeedback;
     setSelectedFeedback(rating);
+    setFeedbackCounts((prev) => ({
+      thumbsUp: Math.max(0, prev.thumbsUp + (rating === 'thumbs_up' ? 1 : 0) - (previous === 'thumbs_up' ? 1 : 0)),
+      thumbsDown: Math.max(0, prev.thumbsDown + (rating === 'thumbs_down' ? 1 : 0) - (previous === 'thumbs_down' ? 1 : 0)),
+      flagged: Math.max(0, prev.flagged + (rating === 'flag_hallucination' ? 1 : 0) - (previous === 'flag_hallucination' ? 1 : 0)),
+    }));
     const updated = recordUserMessageFeedbackV57(messageId, rating, referenceId);
-    setEvalDashboard(updated);
     onFeedbackRecorded?.(rating, updated);
     try {
       await fetch('/api/v57/feedback', {
@@ -3422,46 +3582,13 @@ export const Phase3ProductionArchitectureCardV57: React.FC<{
         body: JSON.stringify({ messageId, rating, referenceId }),
       });
     } catch {
-      // Local deterministic ledger already updated
+      // Feedback state updated locally
     }
   };
 
-  const handleSubmitAsyncJob = async () => {
-    const created = submitAsyncGenerationJobV57(promptText, selectedJobKind);
-    setQueueJobs(getAsyncJobQueueSnapshotV57());
-    setLatestJobToast(created.notificationBanner);
-    setIsExpanded(true);
-    setActiveTab('async_queue');
-    try {
-      await fetch('/api/jobs/submit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt: promptText,
-          jobKind: selectedJobKind,
-          role: activeRole,
-        }),
-      });
-    } catch {
-      // Local queue already updated
-    }
-  };
-
-  const handleAdvanceJob = (jobId: string) => {
-    const updated = advanceAsyncJobStatusV57(jobId);
-    setQueueJobs(getAsyncJobQueueSnapshotV57());
-    if (updated) {
-      setLatestJobToast(updated.notificationBanner);
-    }
-  };
-
-  const handleGenerateRandomAccuracySuite = () => {
-    const randomSeed = Math.floor(100 + Math.random() * 9899);
-    const report = generateDynamicRandomAccuracyUseCasesV57(randomSeed);
-    setAccuracyReport(report);
-    setIsExpanded(true);
-    setActiveTab('evals_and_accuracy');
-  };
+  const currentSdk =
+    PHASE_ONPREM_API_SNIPPETS.find((s) => s.sdkId === activeSdkLang) ||
+    PHASE_ONPREM_API_SNIPPETS[0];
 
   const handleCopySdk = () => {
     navigator.clipboard?.writeText(currentSdk.code).catch(() => {});
@@ -3469,110 +3596,109 @@ export const Phase3ProductionArchitectureCardV57: React.FC<{
     window.setTimeout(() => setCopiedSdk(false), 1600);
   };
 
-  const primaryJob = queueJobs[0];
+  const latestEval = recentEvals[0] || null;
+  const borderClass = isDark ? 'border-slate-800' : 'border-slate-200';
+  const surfaceClass = isDark ? 'bg-slate-950/90 text-slate-100' : 'bg-white text-slate-900';
+  const subCardClass = isDark
+    ? 'border-slate-800 bg-slate-900/60'
+    : 'border-slate-200 bg-slate-50';
+  const mutedText = isDark ? 'text-slate-400' : 'text-slate-500';
+  const headingText = isDark ? 'text-slate-100' : 'text-slate-900';
 
   return (
     <div
       data-testid="phase3-production-architecture-card"
-      className={`rounded-xl border p-3 space-y-2.5 text-xs ${
-        isDark
-          ? 'border-slate-800 bg-slate-950/90 text-slate-100'
-          : 'border-slate-200 bg-slate-50 text-slate-900'
-      }`}
+      className={`rounded-xl border p-3.5 space-y-3 text-xs ${borderClass} ${surfaceClass}`}
     >
-      {/* Compact KISS Top Strip: OTel Summary + Async Queue Badge + Per-Message Feedback Buttons */}
+      {/* Compact Metadata Strip + Feedback Controls */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
-          <span className="font-semibold text-emerald-400">v5.7-GA Observability &amp; Queue</span>
-          <span aria-hidden="true" className="text-slate-600">
-            ·
+        <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
+          <span className="font-semibold text-emerald-500">Live Telemetry &amp; SQLite Evals</span>
+          <span aria-hidden="true" className={mutedText}>·</span>
+          <span data-testid="telemetry-containers-metric" className={headingText}>
+            {diagnosticsMeta
+              ? `Containers ${diagnosticsMeta.onlineCount}/${diagnosticsMeta.totalCount} (${diagnosticsMeta.avgLatencyMs}ms avg)`
+              : 'Containers: Expand to probe'}
           </span>
-          <span data-testid="otel-summary-metric" className="text-slate-300">
-            OTel 6-Span: {otelTrace.totalDurationMs}ms · {otelTrace.totalTokens} tok · $
-            {otelTrace.totalCostUsd.toFixed(5)}
+          <span aria-hidden="true" className={mutedText}>·</span>
+          <span data-testid="telemetry-jobs-metric" className="text-sky-400">
+            SQLite Jobs: {summary ? `${summary.completedGpuJobs}/${summary.totalGpuJobs} ok` : 'Pending load'}
           </span>
-          <span aria-hidden="true" className="text-slate-600">
-            ·
-          </span>
-          <span data-testid="async-job-badge" className="text-sky-300">
-            Queue: {primaryJob?.jobId || 'JOB-90014'} ({primaryJob?.status || 'COMPLETED'})
-          </span>
-          <span aria-hidden="true" className="text-slate-600">
-            ·
-          </span>
-          <span data-testid="eval-sla-badge" className="text-amber-300">
-            SLA {evalDashboard.slaAvailabilityPct}% · Accuracy {accuracyReport.aggregateDataAccuracyPct}%
+          <span aria-hidden="true" className={mutedText}>·</span>
+          <span data-testid="telemetry-eval-metric" className="text-amber-400">
+            {latestEval
+              ? `Eval ${latestEval.accuracyPct}% (${latestEval.passedChecks}/${latestEval.totalChecks})`
+              : summary?.latestEval
+                ? `Eval ${summary.latestEval.accuracyPct}% (${summary.latestEval.passedChecks}/${summary.latestEval.totalChecks})`
+                : summary?.lastEvalAccuracyPct !== null && summary?.lastEvalAccuracyPct !== undefined
+                  ? `Eval ${summary.lastEvalAccuracyPct}% (${summary.lastEvalPassedChecks}/${summary.lastEvalTotalChecks})`
+                  : 'No eval run yet'}
           </span>
         </div>
 
-        {/* Per-Message User Feedback Controls + Expand Toggle */}
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             data-testid={`feedback-thumbs-up-${messageId}`}
-            onClick={() => handleFeedbackClick('thumbs_up')}
-            className={`px-2 py-1 rounded text-[11px] font-mono transition border ${
+            onClick={() => void handleFeedbackClick('thumbs_up')}
+            className={`px-2.5 py-1 rounded-md text-xs font-mono tabular-nums transition border whitespace-nowrap ${
               selectedFeedback === 'thumbs_up'
-                ? 'bg-emerald-500 text-slate-950 border-emerald-400 font-bold'
-                : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-emerald-500/50'
+                ? 'bg-emerald-500 text-slate-950 border-emerald-400 font-semibold'
+                : `${borderClass} ${mutedText} hover:border-emerald-500/50`
             }`}
           >
-            Thumbs Up ({evalDashboard.thumbsUpCount})
+            Helpful ({feedbackCounts.thumbsUp})
           </button>
           <button
             type="button"
             data-testid={`feedback-thumbs-down-${messageId}`}
-            onClick={() => handleFeedbackClick('thumbs_down')}
-            className={`px-2 py-1 rounded text-[11px] font-mono transition border ${
+            onClick={() => void handleFeedbackClick('thumbs_down')}
+            className={`px-2.5 py-1 rounded-md text-xs font-mono tabular-nums transition border whitespace-nowrap ${
               selectedFeedback === 'thumbs_down'
-                ? 'bg-amber-500 text-slate-950 border-amber-400 font-bold'
-                : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-amber-500/50'
+                ? 'bg-amber-500 text-slate-950 border-amber-400 font-semibold'
+                : `${borderClass} ${mutedText} hover:border-amber-500/50`
             }`}
           >
-            Thumbs Down ({evalDashboard.thumbsDownCount})
+            Needs Work ({feedbackCounts.thumbsDown})
           </button>
           <button
             type="button"
             data-testid={`feedback-flag-hallucination-${messageId}`}
-            onClick={() => handleFeedbackClick('flag_hallucination')}
-            className={`px-2 py-1 rounded text-[11px] font-mono transition border ${
+            onClick={() => void handleFeedbackClick('flag_hallucination')}
+            className={`px-2.5 py-1 rounded-md text-xs font-mono tabular-nums transition border whitespace-nowrap ${
               selectedFeedback === 'flag_hallucination'
-                ? 'bg-rose-500 text-white border-rose-400 font-bold'
-                : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-rose-500/50'
+                ? 'bg-rose-500 text-white border-rose-400 font-semibold'
+                : `${borderClass} ${mutedText} hover:border-rose-500/50`
             }`}
           >
-            Flag Hallucination ({evalDashboard.flaggedHallucinationCount})
+            Flag Issue ({feedbackCounts.flagged})
           </button>
           <button
             type="button"
             data-testid={`toggle-phase3-inspector-${messageId}`}
             onClick={() => setIsExpanded((prev) => !prev)}
-            className="px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 text-sky-300 border border-slate-700 font-mono text-[11px] flex items-center gap-1"
+            className={`px-3 py-1 rounded-md border ${borderClass} text-sky-400 hover:border-sky-500/50 font-medium text-xs inline-flex items-center gap-1 whitespace-nowrap`}
           >
-            <span>{isExpanded ? 'Hide Telemetry & Evals' : 'Inspect OTel, Queue, Evals & SDK'}</span>
-            {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+            <span>{isExpanded ? 'Hide Live Telemetry' : 'Inspect Telemetry & Evals'}</span>
+            {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
         </div>
       </div>
 
-      {/* Expandable KISS 4-Tab Inspector */}
+      {/* Expandable 4-Tab Real Telemetry Inspector */}
       {isExpanded && (
         <div
           data-testid="phase3-expanded-inspector"
-          className="pt-2 border-t border-slate-800 space-y-3"
+          className={`pt-3 border-t ${borderClass} space-y-3`}
         >
-          {/* Segmented Tab Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-900 border border-slate-800">
+            <div className={`flex flex-wrap items-center gap-1 p-1 rounded-lg border ${subCardClass}`}>
               {(
                 [
-                  { id: 'otel_waterfall', label: '1. OTel / Langfuse 6-Span Waterfall' },
-                  { id: 'async_queue', label: `2. Async GPU Queue (${queueJobs.length})` },
-                  {
-                    id: 'evals_and_accuracy',
-                    label: `3. Evals & Random Accuracy (${accuracyReport.passedScenarios}/${accuracyReport.totalScenarios})`,
-                  },
-                  { id: 'api_sdk', label: '4. API & SDK Explorer' },
+                  { id: 'cluster_health', label: `Container Health (${containers.length})` },
+                  { id: 'sqlite_jobs', label: `SQLite Jobs (${recentJobs.length})` },
+                  { id: 'live_evals', label: `Live Cluster Evals (${recentEvals.length})` },
+                  { id: 'api_sdk', label: 'Phase 1–4 API Snippets' },
                 ] as const
               ).map((tab) => (
                 <button
@@ -3580,10 +3706,10 @@ export const Phase3ProductionArchitectureCardV57: React.FC<{
                   type="button"
                   data-testid={`phase3-tab-${tab.id}`}
                   onClick={() => setActiveTab(tab.id)}
-                  className={`px-2.5 py-1 rounded-md font-mono text-[11px] transition ${
+                  className={`px-3 py-1 rounded-md text-xs font-medium transition whitespace-nowrap ${
                     activeTab === tab.id
-                      ? 'bg-sky-500 text-slate-950 font-bold'
-                      : 'text-slate-300 hover:text-white'
+                      ? 'bg-sky-500 text-slate-950 font-semibold'
+                      : `${mutedText} hover:${headingText}`
                   }`}
                 >
                   {tab.label}
@@ -3591,383 +3717,251 @@ export const Phase3ProductionArchitectureCardV57: React.FC<{
               ))}
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                data-testid="phase3-quick-submit-job-btn"
-                onClick={handleSubmitAsyncJob}
-                className="px-2.5 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 font-mono text-[11px]"
+                data-testid="phase4-refresh-telemetry-btn"
+                disabled={isLoadingTelemetry}
+                onClick={() => void loadLiveTelemetry()}
+                className={`px-3 py-1.5 rounded-lg border ${borderClass} text-xs font-medium ${headingText} hover:border-sky-500/50 inline-flex items-center gap-1.5 whitespace-nowrap`}
               >
-                + Queue Async Job (/api/jobs/submit)
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingTelemetry ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
               </button>
               <button
                 type="button"
-                data-testid="phase3-generate-random-accuracy-btn"
-                onClick={handleGenerateRandomAccuracySuite}
-                className="px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 font-mono text-[11px]"
+                data-testid="phase4-run-live-eval-btn"
+                disabled={isRunningEval}
+                onClick={() => void handleRunLiveEvaluation()}
+                className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
               >
-                Generate Random Accuracy Use-Cases
+                {isRunningEval ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Activity className="w-3.5 h-3.5" />
+                )}
+                <span>{isRunningEval ? 'Evaluating Cluster…' : 'Run Live Cluster Evaluation'}</span>
               </button>
             </div>
           </div>
 
-          {/* TAB 1: OpenTelemetry / Langfuse 6-Span Waterfall + Output Guardrail Hallucination Confidence Score */}
-          {activeTab === 'otel_waterfall' && (
-            <div data-testid="otel-waterfall-panel" className="space-y-2.5">
-              {/* Release v5.7.2-GA: Hallucination Confidence Score & Internal Logit Variance Re-Ground Bar */}
-              <div
-                data-testid="otel-hallucination-confidence-bar"
-                className={`rounded-lg border p-2.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] ${
-                  otelTrace.logitVarianceExceeded
-                    ? 'border-amber-500/60 bg-amber-950/30 text-amber-200'
-                    : 'border-emerald-500/40 bg-emerald-950/20 text-emerald-200'
-                }`}
-              >
-                <div className="space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-2 font-bold">
-                    <span data-testid="otel-confidence-score-value">
-                      Output Guardrail Hallucination Confidence Score: {otelTrace.hallucinationConfidenceScorePct}%
-                    </span>
-                    <span>·</span>
-                    <span data-testid="otel-logit-variance-value">
-                      Internal Logit Variance: σ² = {otelTrace.internalLogitVariance} (Threshold ≤ {otelTrace.logitVarianceThreshold})
-                    </span>
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[10px] ${
-                        otelTrace.logitVarianceExceeded
-                          ? 'bg-rose-500/30 text-rose-200 border border-rose-500/50'
-                          : 'bg-emerald-500/25 text-emerald-200 border border-emerald-500/40'
-                      }`}
-                    >
-                      {otelTrace.reGroundLoopStatus}
-                    </span>
-                  </div>
-                  {reGroundBannerText && (
-                    <div
-                      data-testid="otel-reground-status-summary"
-                      className="text-[10px] text-sky-300"
-                    >
-                      {reGroundBannerText}
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    data-testid="otel-simulate-logit-spike-btn"
-                    onClick={handleSimulateHighLogitVariance}
-                    className="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-[10px] font-bold"
-                  >
-                    Simulate Logit Spike (σ² &gt; 0.18)
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="otel-trigger-reground-btn"
-                    onClick={handleTriggerOtelReGround}
-                    className="px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[10px] font-bold"
-                  >
-                    Execute Re-Ground Loop (≥2 Shards)
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
-                <span>
-                  Trace ID: <strong className="text-slate-200">{otelTrace.traceId}</strong> ·
-                  Session: {otelTrace.langfuseSessionId}
-                </span>
-                <span className="text-emerald-400">
-                  Total: {otelTrace.totalDurationMs} ms (SLA ≤ {otelTrace.slaTargetMs} ms) ·{' '}
-                  {otelTrace.totalTokens} tokens · ${otelTrace.totalCostUsd.toFixed(5)}
-                </span>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-[11px] font-mono">
-                  <thead>
-                    <tr className="border-b border-slate-800 text-slate-400 text-[10px]">
-                      <th className="py-1 pr-2">Span Stage</th>
-                      <th className="py-1 px-2">Waterfall Timeline</th>
-                      <th className="py-1 px-2 text-right">Latency</th>
-                      <th className="py-1 px-2 text-right">Tokens</th>
-                      <th className="py-1 pl-2 text-right">Cost (USD)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/60">
-                    {otelTrace.spans.map((sp) => {
-                      const leftPct = Math.min(
-                        92,
-                        Math.round((sp.startOffsetMs / otelTrace.totalDurationMs) * 100)
-                      );
-                      const widthPct = Math.max(
-                        6,
-                        Math.min(100 - leftPct, Math.round(sp.shareOfTurnPct))
-                      );
-                      return (
-                        <tr key={sp.spanId} data-testid={`otel-span-row-${sp.spanId}`}>
-                          <td className="py-1.5 pr-2">
-                            <div className="text-slate-200 font-semibold">{sp.stage}</div>
-                            <div className="text-[10px] text-slate-400">{sp.attributesSummary}</div>
-                          </td>
-                          <td className="py-1.5 px-2 w-44">
-                            <div className="w-full h-2.5 rounded bg-slate-900 overflow-hidden relative">
-                              <div
-                                className="h-full bg-sky-500 rounded"
-                                style={{
-                                  marginLeft: `${leftPct}%`,
-                                  width: `${widthPct}%`,
-                                }}
-                              />
-                            </div>
-                          </td>
-                          <td className="py-1.5 px-2 text-right text-emerald-300">
-                            {sp.durationMs.toFixed(1)} ms
-                          </td>
-                          <td className="py-1.5 px-2 text-right text-slate-300">
-                            {sp.totalTokens}
-                          </td>
-                          <td className="py-1.5 pl-2 text-right text-amber-300">
-                            ${sp.costUsd.toFixed(5)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+          {telemetryError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-500/50 bg-rose-950/30 p-3 text-xs text-rose-200 flex items-center gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+              <span>{telemetryError}</span>
             </div>
           )}
 
-          {/* TAB 2: Asynchronous Job Queue (/api/jobs/submit) & GPU Serving Telemetry */}
-          {activeTab === 'async_queue' && (
-            <div data-testid="async-job-queue-panel" className="space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/80 p-2.5">
-                <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
-                  <span className="text-sky-300 font-semibold">Async Job Dispatcher:</span>
-                  <select
-                    aria-label="Select Async Job Type"
-                    data-testid="async-job-kind-select"
-                    value={selectedJobKind}
-                    onChange={(e) => setSelectedJobKind(e.target.value as AsyncJobKind)}
-                    className="px-2 py-1 rounded bg-slate-950 text-slate-200 border border-slate-700 text-[11px] font-mono"
-                  >
-                    <option value="pptx_document_pack">
-                      OpenXML .pptx + %PDF-1.4 Document Pack
-                    </option>
-                    <option value="video_gen">8K Multi-Shot Video (SGLang Queue)</option>
-                    <option value="image_gen">8K Image Render (TensorRT-LLM Batch)</option>
-                    <option value="deep_research_batch">Deep Research Batch Crawl</option>
-                  </select>
-                  <button
-                    type="button"
-                    data-testid="submit-async-job-btn"
-                    onClick={handleSubmitAsyncJob}
-                    className="px-2.5 py-1 rounded bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-[11px]"
-                  >
-                    Submit Non-Blocking Job
-                  </button>
+          {/* TAB 1: Real Container Health & VRAM Matrix */}
+          {activeTab === 'cluster_health' && (
+            <div data-testid="telemetry-cluster-health-panel" className="space-y-3">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 font-mono tabular-nums">
+                <div className={`rounded-lg border p-3 ${subCardClass}`}>
+                  <div className={`text-[11px] font-sans ${mutedText}`}>SQLite GPU / LoRA Jobs</div>
+                  <div className={`text-base font-semibold ${headingText} mt-0.5`}>
+                    {summary ? summary.totalGpuJobs : 0}
+                  </div>
+                  <div className="text-[11px] text-emerald-400">
+                    {summary ? `${summary.completedGpuJobs} completed · ${summary.failedGpuJobs} failed` : 'No runs'}
+                  </div>
                 </div>
-                <div
-                  data-testid="async-job-notification-banner"
-                  className="text-[11px] font-mono text-emerald-300"
-                >
-                  {latestJobToast}
+                <div className={`rounded-lg border p-3 ${subCardClass}`}>
+                  <div className={`text-[11px] font-sans ${mutedText}`}>Mean Job Duration</div>
+                  <div className={`text-base font-semibold ${headingText} mt-0.5`}>
+                    {summary ? `${summary.avgJobDurationMs} ms` : '0 ms'}
+                  </div>
+                  <div className={`text-[11px] ${mutedText}`}>
+                    LoRA: {summary?.loraTrainJobsCount || 0} · GGUF: {summary?.ggufExportJobsCount || 0}
+                  </div>
+                </div>
+                <div className={`rounded-lg border p-3 ${subCardClass}`}>
+                  <div className={`text-[11px] font-sans ${mutedText}`}>Host GPU / VRAM</div>
+                  <div className={`text-base font-semibold ${headingText} mt-0.5`}>
+                    {diagnosticsMeta?.hostVramUtilizationPct !== null &&
+                    diagnosticsMeta?.hostVramUtilizationPct !== undefined
+                      ? `${diagnosticsMeta.hostVramUtilizationPct}%`
+                      : 'CPU / Unattached'}
+                  </div>
+                  <div className={`text-[11px] truncate ${mutedText}`}>
+                    {diagnosticsMeta?.hostGpuName || 'No GPU reported'}
+                  </div>
+                </div>
+                <div className={`rounded-lg border p-3 ${subCardClass}`}>
+                  <div className={`text-[11px] font-sans ${mutedText}`}>Last Real Evaluation</div>
+                  <div className="text-base font-semibold text-emerald-400 mt-0.5">
+                    {latestEval ? `${latestEval.accuracyPct}%` : 'Not Run'}
+                  </div>
+                  <div className={`text-[11px] ${mutedText}`}>
+                    {latestEval
+                      ? `${latestEval.passedChecks}/${latestEval.totalChecks} probes passed`
+                      : 'Click Run Live Cluster Evaluation'}
+                  </div>
                 </div>
               </div>
 
-              {primaryJob && (
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-[11px] font-mono">
-                  <div className="rounded border border-slate-800 bg-slate-900/60 p-2">
-                    <div className="text-[10px] text-slate-400">Serving Engine</div>
-                    <div className="text-slate-100 font-semibold">
-                      {primaryJob.infrastructure.servingEngine}
-                    </div>
-                    <div className="text-[10px] text-emerald-400">
-                      Batch {primaryJob.infrastructure.batchSizeActive}/
-                      {primaryJob.infrastructure.maxBatchSize} · KV Hit{' '}
-                      {primaryJob.infrastructure.kvCacheHitRatePct}%
-                    </div>
+              {containers.length === 0 ? (
+                <div className={`p-4 rounded-lg border text-center ${subCardClass} ${mutedText}`}>
+                  {isLoadingTelemetry
+                    ? 'Probing configured local services...'
+                    : 'No service telemetry loaded yet.'}
+                </div>
+              ) : (
+                <div className={`overflow-x-auto rounded-lg border ${borderClass}`}>
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className={`border-b ${borderClass} ${mutedText}`}>
+                        <th className="py-2 px-3 font-medium">Service</th>
+                        <th className="py-2 px-3 font-medium">Status</th>
+                        <th className="py-2 px-3 font-medium text-right">Latency</th>
+                        <th className="py-2 px-3 font-medium text-right">VRAM</th>
+                        <th className="py-2 px-3 font-medium">Detail</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/50 font-mono tabular-nums">
+                      {containers.map((c) => (
+                        <tr key={c.id} data-testid={`telemetry-container-${c.id}`}>
+                          <td className={`py-2 px-3 font-sans font-medium ${headingText}`}>
+                            {c.serviceName}
+                          </td>
+                          <td
+                            className={`py-2 px-3 ${
+                              c.status === 'online'
+                                ? 'text-emerald-400'
+                                : c.status === 'degraded'
+                                  ? 'text-amber-400'
+                                  : 'text-rose-400'
+                            }`}
+                          >
+                            {c.status}
+                          </td>
+                          <td className={`py-2 px-3 text-right ${mutedText}`}>{c.latencyMs} ms</td>
+                          <td className={`py-2 px-3 text-right ${headingText}`}>
+                            {c.vramUsedMb !== null
+                              ? `${c.vramUsedMb}${c.vramTotalMb ? `/${c.vramTotalMb}` : ''} MB`
+                              : 'N/A'}
+                          </td>
+                          <td className={`py-2 px-3 font-sans max-w-[260px] truncate ${mutedText}`} title={c.detail}>
+                            {c.detail}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 2: Real Persisted SQLite GPU / Multimodal / LoRA Jobs */}
+          {activeTab === 'sqlite_jobs' && (
+            <div data-testid="telemetry-sqlite-jobs-panel" className="space-y-2">
+              {recentJobs.length === 0 ? (
+                <div className={`p-4 rounded-lg border text-center ${subCardClass} ${mutedText}`}>
+                  No Phase 3 multimodal or Phase 4 LoRA/GGUF jobs persisted in SQLite yet. Context: {promptText.slice(0, 72)}
+                </div>
+              ) : (
+                <div className={`overflow-x-auto rounded-lg border ${borderClass}`}>
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className={`border-b ${borderClass} ${mutedText}`}>
+                        <th className="py-2 px-3 font-medium">Job ID</th>
+                        <th className="py-2 px-3 font-medium">Type</th>
+                        <th className="py-2 px-3 font-medium">Status</th>
+                        <th className="py-2 px-3 font-medium">VRAM Evicted</th>
+                        <th className="py-2 px-3 font-medium">Error / Output</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/50 font-mono tabular-nums">
+                      {recentJobs.map((job) => (
+                        <tr key={job.jobId} data-testid={`sqlite-job-row-${job.jobId}`}>
+                          <td className="py-2 px-3 font-semibold text-sky-400">{job.jobId}</td>
+                          <td className={`py-2 px-3 ${headingText}`}>{job.jobType}</td>
+                          <td
+                            className={`py-2 px-3 ${
+                              job.status === 'completed'
+                                ? 'text-emerald-400'
+                                : job.status === 'failed'
+                                  ? 'text-rose-400'
+                                  : 'text-sky-300'
+                            }`}
+                          >
+                            {job.status}
+                          </td>
+                          <td className={`py-2 px-3 ${mutedText}`}>{job.vramEvicted ? 'Yes' : 'No'}</td>
+                          <td className={`py-2 px-3 font-sans max-w-[260px] truncate ${mutedText}`}>
+                            {job.error ||
+                              String(job.result?.ggufFile || job.result?.artifactUrl || job.updatedAt || 'Recorded')}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 3: Real Live Cluster Evaluations */}
+          {activeTab === 'live_evals' && (
+            <div data-testid="telemetry-live-evals-panel" className="space-y-3">
+              {!latestEval ? (
+                <div className={`p-4 rounded-lg border text-center ${subCardClass} ${mutedText}`}>
+                  No evaluation runs recorded in SQLite yet. Click &ldquo;Run Live Cluster Evaluation&rdquo; to test every configured local service and sandbox round-trip.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <div className={`flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-xs ${headingText}`}>
+                    <span>
+                      Run <strong className="text-sky-400">{latestEval.evalId}</strong> ·{' '}
+                      {latestEval.passedChecks}/{latestEval.totalChecks} checks passed ({latestEval.accuracyPct}%)
+                    </span>
+                    <span className={mutedText}>
+                      Avg Latency: {latestEval.avgLatencyMs ?? latestEval.durationMs ?? 0} ms · {latestEval.createdAt}
+                    </span>
                   </div>
-                  <div className="rounded border border-slate-800 bg-slate-900/60 p-2">
-                    <div className="text-[10px] text-slate-400">Kubernetes GPU Autoscaler</div>
-                    <div className="text-slate-100 font-semibold">
-                      {primaryJob.infrastructure.k8sNodePool}
-                    </div>
-                    <div className="text-[10px] text-sky-300">
-                      Pods: {primaryJob.infrastructure.activeGpuPods}/
-                      {primaryJob.infrastructure.maxAutoscaleGpuPods} · GPU Util{' '}
-                      {primaryJob.infrastructure.gpuUtilizationPct}%
-                    </div>
-                  </div>
-                  <div className="rounded border border-slate-800 bg-slate-900/60 p-2">
-                    <div className="text-[10px] text-slate-400">Token-Bucket Rate Limiter</div>
-                    <div className="text-slate-100 font-semibold">
-                      {primaryJob.infrastructure.rateLimitStatus}
-                    </div>
-                    <div className="text-[10px] text-amber-300">
-                      {primaryJob.infrastructure.rateLimiterRequestsPerMin} req/min ·{' '}
-                      {primaryJob.infrastructure.rateLimiterRemainingTokens.toLocaleString()} tok
-                    </div>
-                  </div>
-                  <div className="rounded border border-slate-800 bg-slate-900/60 p-2">
-                    <div className="text-[10px] text-slate-400">Circuit Breaker &amp; Fallback</div>
-                    <div className="text-emerald-300 font-semibold">
-                      {primaryJob.infrastructure.circuitBreakerState}
-                    </div>
-                    <div className="text-[10px] text-slate-400 truncate">
-                      {primaryJob.infrastructure.fallbackModelId}
-                    </div>
+                  <div className="space-y-1.5">
+                    {latestEval.checks.map((chk) => (
+                      <div
+                        key={chk.id}
+                        data-testid={`live-eval-check-${chk.id}`}
+                        className={`rounded-lg border p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${subCardClass}`}
+                      >
+                        <div>
+                          <div className={`font-semibold ${headingText}`}>{chk.name}</div>
+                          <div className={`text-[11px] font-mono ${mutedText}`}>{chk.detail}</div>
+                        </div>
+                        <div className="font-mono tabular-nums text-right shrink-0">
+                          <span className={chk.passed ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
+                            {chk.passed ? 'PASS' : 'FAIL'}
+                          </span>
+                          <span className={`ml-2 ${mutedText}`}>{chk.latencyMs} ms</span>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}
-
-              <div className="space-y-1.5">
-                {queueJobs.slice(0, 4).map((job) => (
-                  <div
-                    key={job.jobId}
-                    data-testid={`async-job-row-${job.jobId}`}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-900/50 px-2.5 py-1.5 font-mono text-[11px]"
-                  >
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-bold text-sky-300">{job.jobId}</span>
-                      <span className="text-slate-300">{job.outputArtifactName}</span>
-                      <span className="text-slate-400">({job.infrastructure.servingEngine})</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={
-                          job.status === 'COMPLETED'
-                            ? 'text-emerald-400 font-bold'
-                            : 'text-amber-300 font-bold'
-                        }
-                      >
-                        {job.status} ({job.progressPct}%)
-                      </span>
-                      {job.status !== 'COMPLETED' && (
-                        <button
-                          type="button"
-                          data-testid={`advance-job-btn-${job.jobId}`}
-                          onClick={() => handleAdvanceJob(job.jobId)}
-                          className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px]"
-                        >
-                          Advance Status
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
             </div>
           )}
 
-          {/* TAB 3: Evaluation Dashboard & Dynamic Random Data-Accuracy Generator */}
-          {activeTab === 'evals_and_accuracy' && (
-            <div data-testid="evals-and-accuracy-panel" className="space-y-3">
-              {/* Top KPI Row */}
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-2 font-mono text-[11px]">
-                <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
-                  <div className="text-[10px] text-slate-400">Overall Eval Accuracy</div>
-                  <div
-                    data-testid="eval-overall-accuracy"
-                    className="text-sm font-bold text-emerald-400"
-                  >
-                    {evalDashboard.overallAccuracyPct}%
-                  </div>
-                  <div className="text-[10px] text-slate-400">
-                    Dataset: {evalDashboard.evalDatasetSize} real tasks
-                  </div>
-                </div>
-                <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
-                  <div className="text-[10px] text-slate-400">Hallucination Rate</div>
-                  <div className="text-sm font-bold text-sky-300">
-                    {evalDashboard.hallucinationRatePct}%
-                  </div>
-                  <div className="text-[10px] text-slate-400">
-                    Flagged: {evalDashboard.flaggedHallucinationCount}
-                  </div>
-                </div>
-                <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
-                  <div className="text-[10px] text-slate-400">Sandboxed Tool Success</div>
-                  <div className="text-sm font-bold text-emerald-300">
-                    {evalDashboard.toolSuccessRatePct}%
-                  </div>
-                  <div className="text-[10px] text-slate-400">
-                    OpenXML .pptx / DOCX / PDF
-                  </div>
-                </div>
-                <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
-                  <div className="text-[10px] text-slate-400">Production SLA Tracker</div>
-                  <div className="text-sm font-bold text-amber-300">
-                    {evalDashboard.slaAvailabilityPct}% (Target {evalDashboard.slaTargetPct}%)
-                  </div>
-                  <div className="text-[10px] text-emerald-400">
-                    {evalDashboard.regressionGateStatus}
-                  </div>
-                </div>
-              </div>
-
-              {/* Dynamic Random Use-Case & Data Accuracy Scenarios Table */}
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
-                  <span className="text-amber-300 font-semibold">
-                    Dynamic Random Data-Accuracy Test Suite ({accuracyReport.suiteRunId} · Seed{' '}
-                    {accuracyReport.seedUsed} · {accuracyReport.passedScenarios}/
-                    {accuracyReport.totalScenarios} PASSED ·{' '}
-                    {accuracyReport.aggregateDataAccuracyPct}% Accuracy)
-                  </span>
-                  <button
-                    type="button"
-                    data-testid="rerun-random-accuracy-suite-btn"
-                    onClick={handleGenerateRandomAccuracySuite}
-                    className="px-2.5 py-1 rounded bg-amber-500 text-slate-950 font-bold text-[11px]"
-                  >
-                    Synthesize New Random Test Cases
-                  </button>
-                </div>
-
-                <div className="space-y-1.5">
-                  {accuracyReport.scenarios.map((sc) => (
-                    <div
-                      key={sc.scenarioId}
-                      data-testid={`accuracy-scenario-${sc.category}`}
-                      className="rounded border border-slate-800 bg-slate-900/60 p-2 font-mono text-[11px] space-y-1"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-semibold text-slate-100">
-                          {sc.scenarioId} [{sc.category}]: {sc.title}
-                        </span>
-                        <span className="text-emerald-400 font-bold">
-                          ✓ {sc.dataAccuracyPct}% ACCURATE ({sc.passed ? 'PASS' : 'FAIL'})
-                        </span>
-                      </div>
-                      <div className="text-[10px] text-sky-300">
-                        Prompt: &ldquo;{sc.generatedPrompt}&rdquo;
-                      </div>
-                      <div className="text-[10px] text-slate-300">
-                        Verified Output: {sc.actualVerifiedOutput}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* TAB 4: API & SDK Explorer (cURL, TypeScript, Python) */}
+          {/* TAB 4: Phase 1-4 API Snippets */}
           {activeTab === 'api_sdk' && (
-            <div data-testid="api-sdk-explorer-panel" className="space-y-2">
+            <div data-testid="api-sdk-explorer-panel" className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1">
-                  {sdkSnippets.map((sdk) => (
+                <div className="flex items-center gap-1.5">
+                  {PHASE_ONPREM_API_SNIPPETS.map((sdk) => (
                     <button
                       key={sdk.sdkId}
                       type="button"
                       data-testid={`sdk-lang-btn-${sdk.sdkId}`}
                       onClick={() => setActiveSdkLang(sdk.sdkId)}
-                      className={`px-2.5 py-1 rounded font-mono text-[11px] transition ${
+                      className={`px-3 py-1 rounded-md font-mono text-xs transition ${
                         activeSdkLang === sdk.sdkId
-                          ? 'bg-emerald-500 text-slate-950 font-bold'
-                          : 'bg-slate-900 text-slate-300 border border-slate-800'
+                          ? 'bg-emerald-500 text-slate-950 font-semibold'
+                          : `border ${borderClass} ${mutedText}`
                       }`}
                     >
                       {sdk.label}
@@ -3978,17 +3972,17 @@ export const Phase3ProductionArchitectureCardV57: React.FC<{
                   type="button"
                   data-testid="copy-sdk-snippet-btn"
                   onClick={handleCopySdk}
-                  className="px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 text-emerald-300 border border-slate-700 font-mono text-[11px]"
+                  className={`px-3 py-1 rounded-md border ${borderClass} text-emerald-400 font-mono text-xs`}
                 >
-                  {copiedSdk ? '✓ Copied SDK Code' : 'Copy SDK Snippet'}
+                  {copiedSdk ? 'Copied' : 'Copy Snippet'}
                 </button>
               </div>
-              <div className="text-[11px] font-mono text-slate-400">
+              <div className={`text-xs font-mono ${mutedText}`}>
                 {currentSdk.endpointPath} — {currentSdk.description}
               </div>
               <pre
                 data-testid="sdk-code-pre"
-                className="p-3 rounded-lg bg-[#060911] border border-slate-800 font-mono text-[11px] text-slate-100 overflow-x-auto leading-relaxed"
+                className="p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-xs text-slate-100 overflow-x-auto leading-relaxed"
               >
                 <code>{currentSdk.code}</code>
               </pre>
@@ -3999,4 +3993,5 @@ export const Phase3ProductionArchitectureCardV57: React.FC<{
     </div>
   );
 };
+
 

@@ -1,5 +1,0 @@
-{
-  "summary":  "Updated Cumulative Release Verification, Feature Inventory & Bug Regression Ledger to include BUG-519, Release v6.4-GA (SVN-r414.0-GA) features, Gate 25 (25/25 passing gates), and 30/30 verified REST/MCP/CLI endpoints.",
-  "updatedAt":  "2026-11-07T14:11:34.324536677Z",
-  "userFacing":  true
-}

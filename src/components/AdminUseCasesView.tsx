@@ -3,7 +3,6 @@ import {
   ALL_DOMAINS,
   DomainCategory,
   UseCaseScenario,
-  TOTAL_PRETRAINED_SCENARIOS,
   queryScenarioCatalog,
   translateNlpToUseCase,
 } from '../utils/engineLogic';
@@ -105,11 +104,10 @@ export const AdminUseCasesView: React.FC<AdminUseCasesViewProps> = ({
       >
         <div>
           <h2 className={`text-lg font-semibold ${headingText}`}>
-            Admin Use-Cases Repository ({catalogResult.totalCatalogCount.toLocaleString()} Total) &
-            Backend NLP Use-Case Builder
+            Admin Use-Cases Repository ({customScenarios.length} Saved) &amp; Backend NLP Use-Case Builder
           </h2>
           <p className={`text-xs ${mutedText} mt-0.5`}>
-            Browse 10,000 deterministic scenario-template variants and save new local scenarios from natural-language prompts.
+            Browse domain scenario templates and save new local scenarios from natural-language prompts.
           </p>
         </div>
 
@@ -138,24 +136,20 @@ export const AdminUseCasesView: React.FC<AdminUseCasesViewProps> = ({
 
       {/* ON-DEMAND USE-CASE SUMMARY PANEL (Shown only when Summary button is clicked) */}
       {showTaxonomySummary && (
-        <div className={`border-2 border-sky-500/50 ${surfaceClass} rounded-xl p-5 space-y-4`}>
+        <div className={`border ${borderClass} ${surfaceClass} rounded-xl p-5 space-y-4`}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className={`text-sm font-semibold ${headingText}`}>
-              Generated Scenario Templates & Local Scenarios
+              Saved Local Scenarios by Domain
             </h3>
-            <span className="text-xs font-mono text-sky-400">
-              {TOTAL_PRETRAINED_SCENARIOS.toLocaleString()} generated template variants + {customScenarios.length}{' '}
-              saved local scenarios
+            <span className="text-xs font-mono tabular-nums text-sky-400">
+              {customScenarios.length} saved local scenarios · {ALL_DOMAINS.length} domains
             </span>
           </div>
           <p className={`text-xs ${mutedText}`}>
-            These deterministic template variants support autocomplete suggestions and scenario matching; they are not pretrained data or model knowledge.
+            Saved scenarios populate workspace starter prompts and quick-launch routing templates without altering model weights.
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-            {ALL_DOMAINS.map((dom, idx) => {
-              const count =
-                Math.floor(TOTAL_PRETRAINED_SCENARIOS / ALL_DOMAINS.length) +
-                (idx < TOTAL_PRETRAINED_SCENARIOS % ALL_DOMAINS.length ? 1 : 0);
+            {ALL_DOMAINS.map((dom) => {
               const customInDom = customScenarios.filter((c) => c.domain === dom).length;
               return (
                 <div
@@ -163,12 +157,11 @@ export const AdminUseCasesView: React.FC<AdminUseCasesViewProps> = ({
                   className={`p-3 rounded-lg border ${borderClass} ${subSurfaceClass} space-y-1`}
                 >
                   <div className={`font-semibold ${headingText}`}>{dom}</div>
-                  <div className="font-mono text-sky-400">
-                    {count.toLocaleString()} template variants
-                    {customInDom > 0 ? ` + ${customInDom} local` : ''}
+                  <div className="font-mono tabular-nums text-sky-400">
+                    {customInDom} saved local scenarios
                   </div>
                   <div className={`text-[11px] ${mutedText}`}>
-                    Auto-routes queries to {dom} specialist MoE experts & XAI verifiers.
+                    Routes domain prompts to configured local runtime endpoints.
                   </div>
                 </div>
               );

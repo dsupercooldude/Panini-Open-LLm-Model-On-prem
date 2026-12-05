@@ -15,7 +15,26 @@ import {
   getPersistentSovereignSettingsV61,
   updatePersistentSovereignSettingsV61,
 } from '../utils/engineLogic';
-import { Smartphone, Laptop, Server, Cloud, ShieldCheck, Baby, Flame, Volume2, Play } from 'lucide-react';
+import {
+  buildPhase3ArtifactUrl,
+  formatPhase3OfflineError,
+  submitAndPollPhase3Job,
+} from '../utils/phase3MultimodalRuntime';
+import {
+  Smartphone,
+  Laptop,
+  Server,
+  Cloud,
+  ShieldCheck,
+  Baby,
+  Flame,
+  Volume2,
+  Play,
+  Network,
+  CheckCircle2,
+  XCircle,
+  RefreshCw,
+} from 'lucide-react';
 
 interface HardwareThermalViewProps {
   activeHardware: HardwareProfile;
@@ -70,18 +89,14 @@ const DEPLOYMENT_ENVS: {
   },
 ];
 
-const PROVIDER_TTS_VOICES = [
-  'alloy',
-  'ash',
-  'ballad',
-  'coral',
-  'echo',
-  'fable',
-  'onyx',
-  'nova',
-  'sage',
-  'shimmer',
-  'verse',
+const KOKORO_TTS_VOICES = [
+  'af_heart',
+  'af_bella',
+  'af_nicole',
+  'am_adam',
+  'am_michael',
+  'bf_emma',
+  'bm_george',
 ];
 
 export const HardwareThermalView: React.FC<HardwareThermalViewProps> = ({
@@ -132,8 +147,177 @@ export const HardwareThermalView: React.FC<HardwareThermalViewProps> = ({
   const [isSynthesizingTts, setIsSynthesizingTts] = useState(false);
   const previewAudioRef = useRef<HTMLAudioElement>(null);
 
+  // On-Prem Phase 1–4 Multi-Container Cluster, Load Balancer & Post-Deploy Verifier
+  const [clusterStatus, setClusterStatus] = useState<{
+    pools: Record<string, Array<{ url: string; healthy: boolean; inflight: number; totalDispatched: number; loadedModels?: string[] }>>;
+    defaultModels?: Record<string, string>;
+    vramEvictionEnabled?: boolean;
+    strictNoPaidApis?: boolean;
+  } | null>(null);
+  const [routePrompt, setRoutePrompt] = useState('Write a TypeScript binary search function');
+  const [routeResult, setRouteResult] = useState<{
+    intent: string;
+    poolId: string;
+    modelName: string;
+    replicaUrl: string;
+    reason: string;
+    loadBalancingStrategy: string;
+  } | null>(null);
+  const [verifyReport, setVerifyReport] = useState<{
+    verifiedAtUtc: string;
+    overallPassed: boolean;
+    atLeastOneActiveModelWorking: boolean;
+    activeWorkingModels: string[];
+    zeroPaidFeaturesEnforced: boolean;
+    passedChecks: number;
+    totalChecks: number;
+    checks: Array<{ id: string; phase: string; name: string; passed: boolean; required: boolean; latencyMs: number; detail: string }>;
+  } | null>(null);
+  const [isVerifyingCluster, setIsVerifyingCluster] = useState(false);
+  const [clusterError, setClusterError] = useState<string | null>(null);
+  const [hostCapabilities, setHostCapabilities] = useState<{
+    dockerInstalled: boolean;
+    dockerDaemonRunning: boolean;
+    dockerComposeAvailable: boolean;
+    ollamaNativeInstalled: boolean;
+    python3Installed: boolean;
+    nvidiaGpuAvailable: boolean;
+    gpuName?: string;
+    recommendedMode: string;
+    summary: string;
+  } | null>(null);
+  const [prepopulatedModels, setPrepopulatedModels] = useState({
+    coder: 'qwen2.5-coder:7b',
+    reasoner: 'deepseek-r1:8b',
+    image: 'flux1-schnell-fp8.safetensors',
+    video: 'ltx-video-2b-v0.9.5.safetensors',
+    embedding: 'BAAI/bge-m3',
+    reranker: 'BAAI/bge-reranker-v2-m3',
+    tts: 'af_heart',
+    stt: 'small',
+    music: 'facebook/musicgen-small',
+    loraBase: 'unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit',
+  });
+  const [vramEvictionEnabled, setVramEvictionEnabled] = useState(true);
+  const [paramsSavedNotice, setParamsSavedNotice] = useState<string | null>(null);
+  const [deployResult, setDeployResult] = useState<{
+    status: string;
+    mode: string;
+    message: string;
+    logs: string[];
+  } | null>(null);
+  const [isAutoDeploying, setIsAutoDeploying] = useState(false);
+
+  const loadClusterStatus = async () => {
+    try {
+      const res = await fetch('/api/onprem/cluster/status');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.ok) {
+        setClusterStatus({
+          pools: data.pools || {},
+          defaultModels: data.config?.defaultModels,
+          vramEvictionEnabled: data.config?.vramEvictionEnabled,
+          strictNoPaidApis: data.config?.strictNoPaidApis,
+        });
+        if (data.config?.defaultModels) {
+          setPrepopulatedModels((prev) => ({ ...prev, ...data.config.defaultModels }));
+        }
+        if (typeof data.config?.vramEvictionEnabled === 'boolean') {
+          setVramEvictionEnabled(data.config.vramEvictionEnabled);
+        }
+        if (data.capabilities) {
+          setHostCapabilities(data.capabilities);
+        }
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  };
+
+  useEffect(() => {
+    loadClusterStatus();
+  }, []);
+
+  const handleSaveClusterParams = async () => {
+    setClusterError(null);
+    setParamsSavedNotice(null);
+    try {
+      const res = await fetch('/api/onprem/cluster/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          defaultModels: prepopulatedModels,
+          vramEvictionEnabled,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setParamsSavedNotice('Prepopulated Phase 1–4 cluster parameters saved.');
+      await loadClusterStatus();
+    } catch (err) {
+      setClusterError(err instanceof Error ? err.message : 'Failed to save cluster parameters.');
+    }
+  };
+
+  const handleTriggerAutoDeploy = async () => {
+    setIsAutoDeploying(true);
+    setClusterError(null);
+    try {
+      const res = await fetch('/api/onprem/auto-deploy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preferNativeFallback: true }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.capabilities) setHostCapabilities(data.capabilities);
+      if (data.deploy) setDeployResult(data.deploy);
+    } catch (err) {
+      setClusterError(err instanceof Error ? err.message : 'Auto-deploy check failed.');
+    } finally {
+      setIsAutoDeploying(false);
+    }
+  };
+
+  const handleTestRoute = async () => {
+    setClusterError(null);
+    try {
+      const res = await fetch('/api/onprem/route', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: routePrompt }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setRouteResult(data.decision);
+    } catch (err) {
+      setClusterError(err instanceof Error ? err.message : 'Route test failed.');
+    }
+  };
+
+  const handleRunPostDeployVerify = async () => {
+    setIsVerifyingCluster(true);
+    setClusterError(null);
+    try {
+      const res = await fetch('/api/onprem/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requireAllPhases: false }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setVerifyReport(data.report);
+      await loadClusterStatus();
+    } catch (err) {
+      setClusterError(err instanceof Error ? err.message : 'Post-deploy verification failed.');
+    } finally {
+      setIsVerifyingCluster(false);
+    }
+  };
+
   const savedVoiceId = selectedTtsVoiceId || localVoiceId;
-  const effectiveVoiceId = PROVIDER_TTS_VOICES.includes(savedVoiceId) ? savedVoiceId : 'alloy';
+  const effectiveVoiceId = KOKORO_TTS_VOICES.includes(savedVoiceId) ? savedVoiceId : 'af_heart';
   const effectiveSpeechRate = typeof ttsSpeechRate === 'number' ? ttsSpeechRate : localSpeechRate;
 
   useEffect(() => {
@@ -169,47 +353,33 @@ export const HardwareThermalView: React.FC<HardwareThermalViewProps> = ({
     setTtsError(null);
     setTtsPreviewResult(null);
     try {
-      const res = await fetch('/api/v63/tts/synthesize', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const job = await submitAndPollPhase3Job({
+        jobType: 'audio_kokoro_tts',
+        payload: {
           text: ttsSampleText,
-          voiceId: effectiveVoiceId,
-          speechRate: effectiveSpeechRate,
-        }),
+          voice: effectiveVoiceId,
+          speed: effectiveSpeechRate,
+        },
+        waitForCompletion: true,
       });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        error?: string;
-        ttsResult?: {
-          audioDataUrl?: string;
-          modelUsed?: string;
-          voiceUsed?: string;
-          byteLength?: number;
-        };
-      };
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || `Speech provider returned HTTP ${res.status}.`);
-      }
-      const result = data.ttsResult;
-      if (
-        !result ||
-        typeof result.audioDataUrl !== 'string' ||
-        !result.audioDataUrl.startsWith('data:audio/') ||
-        typeof result.modelUsed !== 'string' ||
-        typeof result.voiceUsed !== 'string' ||
-        typeof result.byteLength !== 'number'
-      ) {
-        throw new Error('Speech provider returned an invalid audio response.');
-      }
+      const artifactUrl =
+        typeof job.result?.artifactUrl === 'string' && job.result.artifactUrl
+          ? job.result.artifactUrl
+          : buildPhase3ArtifactUrl(job.jobId);
+      const byteLength = Number(job.result?.byte_length || 0);
       setTtsPreviewResult({
-        audioDataUrl: result.audioDataUrl,
-        modelUsed: result.modelUsed,
-        voiceUsed: result.voiceUsed,
-        byteLength: result.byteLength,
+        audioDataUrl: artifactUrl,
+        modelUsed: String(job.result?.engine || 'kokoro-82m'),
+        voiceUsed: String(job.result?.voice || effectiveVoiceId),
+        byteLength,
       });
     } catch (error) {
-      setTtsError(error instanceof Error ? error.message : 'Speech synthesis failed.');
+      const offline = formatPhase3OfflineError(
+        'TTS',
+        error instanceof Error ? error.message : 'Local Kokoro-82M worker unavailable.',
+        'audio_kokoro_tts'
+      );
+      setTtsError(`${offline.message} (${offline.remedialCommand})`);
     } finally {
       setIsSynthesizingTts(false);
     }
@@ -251,6 +421,272 @@ export const HardwareThermalView: React.FC<HardwareThermalViewProps> = ({
           Deployment: {deploymentMode} · Policy: {contentSafetyMode} · Temp:{' '}
           {telemetry.steadyStateTempC}°C
         </div>
+      </div>
+
+      {/* On-Prem Phase 1–4 Multi-Container Cluster, Internal Load Balancer & Post-Deploy Verifier */}
+      <div
+        data-testid="onprem-cluster-panel"
+        className={`border border-emerald-500/35 ${surfaceClass} rounded-xl p-5 space-y-4`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Network className="w-4 h-4 text-emerald-400" />
+            <div>
+              <h3 className={`text-sm font-semibold ${headingText}`}>
+                On-Prem Phase 1–4 Multi-Container Cluster &amp; Internal Load Balancer
+              </h3>
+              <p className={`text-xs ${mutedText}`}>
+                Zero paid APIs · Feature &amp; model-aware routing across Qwen2.5-Coder, DeepSeek-R1, Docling+bge-m3+Qdrant, Sandbox, ComfyUI (FLUX.1 + LTX-Video), Kokoro/Whisper, and Unsloth LoRA/GGUF containers.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-2.5 py-1 rounded-md text-[11px] font-mono bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+              {clusterStatus?.strictNoPaidApis !== false ? 'Zero Paid APIs Enforced' : 'Custom Mode'}
+            </span>
+            <button
+              type="button"
+              data-testid="onprem-auto-deploy-btn"
+              onClick={handleTriggerAutoDeploy}
+              disabled={isAutoDeploying}
+              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+            >
+              {isAutoDeploying ? 'Checking Host Runtime…' : 'Auto-Deploy Stack (Docker / Native)'}
+            </button>
+            <button
+              type="button"
+              data-testid="run-onprem-post-deploy-verify-btn"
+              onClick={handleRunPostDeployVerify}
+              disabled={isVerifyingCluster}
+              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500 text-slate-950 hover:bg-emerald-400 disabled:opacity-50 flex items-center gap-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isVerifyingCluster ? 'animate-spin' : ''}`} />
+              {isVerifyingCluster ? 'Verifying Containers…' : 'Run Post-Deploy Verification'}
+            </button>
+          </div>
+        </div>
+
+        {/* Live Host Runtime Detection (Docker vs No-Docker Native Fallback) */}
+        {hostCapabilities && (
+          <div
+            data-testid="onprem-host-capabilities"
+            className={`p-3 rounded-lg border ${borderClass} ${subSurfaceClass} space-y-1.5 text-xs`}
+          >
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+              <span className={hostCapabilities.dockerDaemonRunning ? 'text-emerald-400' : 'text-amber-400'}>
+                Docker: {hostCapabilities.dockerDaemonRunning ? 'Active' : hostCapabilities.dockerInstalled ? 'CLI Only (Daemon Stopped)' : 'Not Installed'}
+              </span>
+              <span>·</span>
+              <span className={hostCapabilities.ollamaNativeInstalled ? 'text-emerald-400' : mutedText}>
+                Native Ollama: {hostCapabilities.ollamaNativeInstalled ? 'Installed' : 'Not Installed'}
+              </span>
+              <span>·</span>
+              <span className={hostCapabilities.python3Installed ? 'text-emerald-400' : mutedText}>
+                Python 3: {hostCapabilities.python3Installed ? 'Installed' : 'Missing'}
+              </span>
+              <span>·</span>
+              <span className={hostCapabilities.nvidiaGpuAvailable ? 'text-emerald-400' : mutedText}>
+                GPU: {hostCapabilities.nvidiaGpuAvailable ? hostCapabilities.gpuName : 'CPU Fallback Mode'}
+              </span>
+            </div>
+            <p className={`text-[11px] ${mutedText}`}>{hostCapabilities.summary}</p>
+          </div>
+        )}
+
+        {deployResult && (
+          <div
+            data-testid="onprem-auto-deploy-result"
+            className={`p-3 rounded-lg border border-sky-500/35 ${subSurfaceClass} space-y-1.5 text-xs`}
+          >
+            <div className="font-mono font-semibold text-sky-400">
+              Deploy Status: {deployResult.status} ({deployResult.mode})
+            </div>
+            <p className={mutedText}>{deployResult.message}</p>
+            {deployResult.logs.length > 0 && (
+              <pre className={`p-2 rounded border ${borderClass} ${surfaceClass} text-[11px] font-mono overflow-x-auto ${headingText}`}>
+                {deployResult.logs.join('\n')}
+              </pre>
+            )}
+          </div>
+        )}
+
+        {/* Prepopulated Phase 1–4 Parameters (All fields come pre-filled out of the box) */}
+        <div
+          data-testid="onprem-prepopulated-params"
+          className={`p-3.5 rounded-lg border ${borderClass} ${subSurfaceClass} space-y-3`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className={`text-xs font-semibold ${headingText}`}>
+                Prepopulated Phase 1–4 Model &amp; Runtime Parameters
+              </div>
+              <div className={`text-[11px] ${mutedText}`}>
+                All model weights, embeddings, audio voices, and VRAM eviction parameters come pre-configured for zero-prompt execution.
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              <label className="flex items-center gap-1.5 text-[11px] font-mono cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={vramEvictionEnabled}
+                  onChange={(e) => setVramEvictionEnabled(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <span className={headingText}>VRAM Eviction (keep_alive=0)</span>
+              </label>
+              <button
+                type="button"
+                data-testid="onprem-save-params-btn"
+                onClick={handleSaveClusterParams}
+                className="px-3 py-1 rounded-lg text-xs font-semibold border border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/10"
+              >
+                Save Parameters
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+            {(
+              [
+                ['coder', 'Phase 1 Coder Model'],
+                ['reasoner', 'Phase 1 Reasoner Model'],
+                ['image', 'Phase 3 FLUX.1 Image Model'],
+                ['video', 'Phase 3 LTX-Video Model'],
+                ['embedding', 'Phase 2 RAG Embeddings'],
+                ['music', 'Phase 3 MusicGen Model'],
+                ['loraBase', 'Phase 4 Unsloth LoRA Base'],
+              ] as const
+            ).map(([key, label]) => (
+              <div key={key}>
+                <label className={`block text-[11px] font-mono ${mutedText} mb-1`}>{label}</label>
+                <input
+                  type="text"
+                  value={prepopulatedModels[key]}
+                  onChange={(e) =>
+                    setPrepopulatedModels((prev) => ({ ...prev, [key]: e.target.value }))
+                  }
+                  className={`w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border ${borderClass} ${surfaceClass} ${headingText}`}
+                />
+              </div>
+            ))}
+          </div>
+          {paramsSavedNotice && (
+            <p className="text-[11px] font-mono text-emerald-400">{paramsSavedNotice}</p>
+          )}
+        </div>
+
+        {/* 7 Container Pools */}
+        {clusterStatus && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            {Object.entries(clusterStatus.pools).map(([poolId, replicas]) => (
+              <div
+                key={poolId}
+                className={`p-3 rounded-lg border ${borderClass} ${subSurfaceClass} space-y-1`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className={`text-xs font-mono font-semibold ${headingText}`}>{poolId}</span>
+                  <span className="text-[10px] font-mono text-sky-400">
+                    {replicas.length} replica{replicas.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+                {replicas.map((r) => (
+                  <div key={r.url} className={`text-[11px] font-mono truncate ${mutedText}`}>
+                    {r.url}
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Interactive Load-Balancer Route Tester */}
+        <div className={`p-3.5 rounded-lg border ${borderClass} ${subSurfaceClass} space-y-2.5`}>
+          <label
+            htmlFor="onprem-route-test-input"
+            className={`block text-xs font-semibold ${headingText}`}
+          >
+            Test Query-to-Container Internal Load Balancer
+          </label>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              id="onprem-route-test-input"
+              data-testid="onprem-route-test-input"
+              type="text"
+              value={routePrompt}
+              onChange={(e) => setRoutePrompt(e.target.value)}
+              placeholder="e.g. Write a Rust parser, Generate an LTX-Video clip, Run deep research..."
+              className={`flex-1 px-3 py-1.5 text-xs rounded-lg border ${borderClass} ${surfaceClass} ${headingText}`}
+            />
+            <button
+              type="button"
+              data-testid="onprem-route-test-btn"
+              onClick={handleTestRoute}
+              className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 text-slate-950 hover:bg-sky-400 shrink-0"
+            >
+              Test Route
+            </button>
+          </div>
+          {routeResult && (
+            <div
+              data-testid="onprem-route-result"
+              className={`p-2.5 rounded-md border ${borderClass} ${surfaceClass} text-xs font-mono space-y-1`}
+            >
+              <div className="flex flex-wrap items-center gap-3 text-emerald-400">
+                <span>Pool: {routeResult.poolId}</span>
+                <span>Intent: {routeResult.intent}</span>
+                <span>Model: {routeResult.modelName}</span>
+                <span>Target: {routeResult.replicaUrl}</span>
+              </div>
+              <div className={`text-[11px] ${mutedText}`}>{routeResult.reason}</div>
+            </div>
+          )}
+        </div>
+
+        {clusterError && (
+          <p role="alert" className="text-xs text-rose-400">
+            {clusterError}
+          </p>
+        )}
+
+        {/* Post-Deploy Verification Results */}
+        {verifyReport && (
+          <div
+            data-testid="onprem-verify-report"
+            className={`p-3.5 rounded-lg border ${borderClass} ${subSurfaceClass} space-y-2.5`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+              <span className={verifyReport.overallPassed ? 'text-emerald-400 font-semibold' : 'text-amber-400 font-semibold'}>
+                {verifyReport.overallPassed
+                  ? 'POST-DEPLOY VERIFICATION PASSED'
+                  : 'CONTAINERS NOT ACTIVE ON THIS HOST (RUN ./scripts/deploy-onprem.sh ON DOCKER HOST)'}
+              </span>
+              <span className={mutedText}>
+                Active Models: {verifyReport.activeWorkingModels.length} · Checks Passed:{' '}
+                {verifyReport.passedChecks}/{verifyReport.totalChecks}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {verifyReport.checks.map((chk) => (
+                <div
+                  key={chk.id}
+                  className={`p-2 rounded border ${borderClass} ${surfaceClass} flex items-start gap-2 text-[11px]`}
+                >
+                  {chk.passed ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <XCircle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                  )}
+                  <div className="min-w-0">
+                    <div className={`font-semibold truncate ${headingText}`}>
+                      [{chk.phase}] {chk.name}
+                    </div>
+                    <div className={`font-mono truncate ${mutedText}`}>{chk.detail}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Prompt Content Safety & Guardrail Mode (Admin-Controlled Global Policy: Safe Mode, Child Mode, NSFW Mode) */}
@@ -485,7 +921,7 @@ export const HardwareThermalView: React.FC<HardwareThermalViewProps> = ({
               onChange={(e) => handleSelectVoice(e.target.value)}
               className={`w-full px-3 py-2 text-xs font-mono rounded-lg border ${borderClass} ${subSurfaceClass} ${headingText}`}
             >
-              {PROVIDER_TTS_VOICES.map((voice) => (
+              {KOKORO_TTS_VOICES.map((voice) => (
                 <option key={voice} value={voice}>
                   {voice}
                 </option>

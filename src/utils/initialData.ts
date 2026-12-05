@@ -19,6 +19,7 @@ import {
   ContentSafetyMode,
   AmbiguityClarificationOption,
   ThreadContextMemory,
+  DeepResearchPlanStep,
   PendingDeepResearchPlan,
   InputGuardrailScanResult,
   OutputGuardrailScanResult,
@@ -44,6 +45,14 @@ import {
   SearchGroundingResult,
   VideoAspectRatio,
 } from './multimodalSuite';
+
+import type {
+  Phase1OfflineErrorInfo,
+  Phase1StreamTelemetry,
+  SandboxExecOutcome,
+} from './phase1Runtime';
+import type { Phase2OfflineErrorInfo, Phase2ResearchOutcome } from './phase2RagRuntime';
+import type { Phase3JobRecord, Phase3OfflineErrorInfo } from './phase3MultimodalRuntime';
 
 export interface ChatMessage {
   id: string;
@@ -108,6 +117,28 @@ export interface ChatMessage {
   userFeedbackRating?: UserFeedbackRatingV57;
   thinkingPlanV59?: ThinkingModeExecutionPlanV59;
   engineeredPromptSpecV59?: AutoEngineeredPromptSpecV59;
+  isStreaming?: boolean;
+  streamingStatus?: string;
+  phase1Telemetry?: Phase1StreamTelemetry;
+  phase1Error?: Phase1OfflineErrorInfo;
+  retryFeature?: 'chat' | 'coding';
+  retryPrompt?: string;
+  sandboxResultsByBlockId?: Record<string, SandboxExecOutcome>;
+  sandboxRunningBlockId?: string;
+  sandboxErrorByBlockId?: Record<string, string>;
+  phase2Research?: Phase2ResearchOutcome;
+  phase2Error?: Phase2OfflineErrorInfo;
+  retryResearchSteps?: DeepResearchPlanStep[];
+  phase3JobId?: string;
+  phase3Status?: Phase3JobRecord['status'];
+  phase3Error?: Phase3OfflineErrorInfo;
+  retryPhase3Config?: {
+    kind: 'Image' | 'Video' | 'Music';
+    prompt: string;
+    aspectRatio?: VideoAspectRatio;
+    durationSeconds?: number;
+    sourcePhotoDataUrl?: string;
+  };
 }
 
 export interface ChatThreadSession {
@@ -131,7 +162,9 @@ export interface GeneratedMediaItem {
   resolution: string;
   aspectRatio?: VideoAspectRatio;
   sourcePhotoDataUrl?: string;
+  imageUrl?: string;
   videoUrl?: string;
+  phase3JobId?: string;
   modelUsed?: string;
   durationSec?: number;
   fps?: number;
@@ -166,7 +199,7 @@ export interface CentralizedLogEntry {
   id: string;
   timestamp: string;
   severity: 'INFO' | 'WARN' | 'CRITICAL';
-  subsystem: 'QuantEngine' | 'ThermalGov' | 'VideoPacer' | 'AuthRBAC' | 'BackupSync' | 'CICD';
+  subsystem: 'QuantEngine' | 'ThermalGov' | 'VideoPacer' | 'AuthRBAC' | 'BackupSync' | 'CICD' | 'ContainerMesh';
   message: string;
   acknowledged?: boolean;
 }
@@ -1160,23 +1193,13 @@ export const INITIAL_LOGS: CentralizedLogEntry[] = [
 
 export const INITIAL_BACKUPS: BackupSnapshot[] = [
   {
-    id: 'BKP-20261020-21',
-    label: 'Automated 4h Checkpoint (Panini 400B Weights Delta + 10,000 Scenarios)',
+    id: 'BKP-SQLITE-SEED-01',
+    label: 'Initial SQLite Schema & Local Scenario Baseline',
     timestamp: '2026-10-20 21:00 UTC',
-    sizeGb: 4.82,
+    sizeGb: 0.04,
     sha256: '4f9a88e1d72c9014b6a3e091f2857c812a3049b1',
-    includesWeightsDelta: true,
-    includesScenariosCount: 10000,
-    status: 'Verified',
-  },
-  {
-    id: 'BKP-20261020-17',
-    label: 'Pre-v5.0.0 Panini Release Snapshot (Full Registry + RBAC State)',
-    timestamp: '2026-10-20 17:00 UTC',
-    sizeGb: 4.76,
-    sha256: '8c12f309a4b711e5d2093a67b89c1420e91a55d0',
-    includesWeightsDelta: true,
-    includesScenariosCount: 10000,
+    includesWeightsDelta: false,
+    includesScenariosCount: 8,
     status: 'Verified',
   },
 ];

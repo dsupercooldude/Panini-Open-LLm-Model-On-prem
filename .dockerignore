@@ -1,0 +1,8 @@
+node_modules
+dist
+data
+models
+.git
+.env
+.playwright-cli
+*.log

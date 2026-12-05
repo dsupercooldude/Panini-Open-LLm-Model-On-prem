@@ -960,104 +960,14 @@ jobs:
             </div>
           )}
 
-          {/* 10,000 Pretrained Use-Cases Taxonomy across 9 Domains */}
-          <div className={`border ${borderClass} ${surfaceClass} rounded-xl p-5 space-y-4`}>
+          {/* Domain Coverage Overview */}
+          <div className={`border ${borderClass} ${surfaceClass} rounded-xl p-5 space-y-3`}>
             <h3 className={`text-sm font-semibold ${headingText}`}>
-              README: 10,000 Pretrained Use-Cases Taxonomy Across 9 Domains (Under-the-Hood Engine)
+              Workspace Domain Coverage &amp; Phase 1–4 Execution Architecture
             </h3>
             <p className={`text-xs ${mutedText}`}>
-              These 10,000 pretrained scenarios are embedded in the repository and automatically leveraged when users type or ask questions:
+              Live responses route through local Ollama models (Phase 1), local Docling + Qdrant + BAAI/bge-m3 RAG pipelines (Phase 2), ComfyUI / Kokoro / Whisper / MusicGen workers (Phase 3), and Unsloth / PEFT LoRA fine-tuning + llama.cpp GGUF export (Phase 4).
             </p>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className={`border-b ${borderClass} ${mutedText}`}>
-                    <th className="py-2 px-3 font-medium">Scenario ID Range</th>
-                    <th className="py-2 px-3 font-medium">Domain</th>
-                    <th className="py-2 px-3 font-medium">Count</th>
-                    <th className="py-2 px-3 font-medium">Pretrained Capabilities Leveraged Automatically</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/50 font-mono tabular-nums">
-                  <tr>
-                    <td className="py-2 px-3 text-sky-400">SCN-00001 – SCN-01112</td>
-                    <td className={`py-2 px-3 font-sans font-semibold ${headingText}`}>Science</td>
-                    <td className={`py-2 px-3 ${mutedText}`}>1,112</td>
-                    <td className={`py-2 px-3 font-sans ${mutedText}`}>
-                      Quantum chromodynamics lattice gauge, CRISPR-Cas13 kinetics, plasma physics, perovskite bandgaps
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="py-2 px-3 text-sky-400">SCN-01113 – SCN-02223</td>
-                    <td className={`py-2 px-3 font-sans font-semibold ${headingText}`}>Mathematics</td>
-                    <td className={`py-2 px-3 ${mutedText}`}>1,111</td>
-                    <td className={`py-2 px-3 font-sans ${mutedText}`}>
-                      4-stage symbolic proofs, Riemannian Ricci flow, Galois cohomology, Navier-Stokes regularity
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="py-2 px-3 text-sky-400">SCN-02224 – SCN-03334</td>
-                    <td className={`py-2 px-3 font-sans font-semibold ${headingText}`}>Geology</td>
-                    <td className={`py-2 px-3 ${mutedText}`}>1,111</td>
-                    <td className={`py-2 px-3 font-sans ${mutedText}`}>
-                      Subduction zone eclogite metamorphism, U-Pb zircon dating, 3D seismic waveform inversion
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="py-2 px-3 text-sky-400">SCN-03335 – SCN-04445</td>
-                    <td className={`py-2 px-3 font-sans font-semibold ${headingText}`}>History</td>
-                    <td className={`py-2 px-3 ${mutedText}`}>1,111</td>
-                    <td className={`py-2 px-3 font-sans ${mutedText}`}>
-                      Primary archival paleography, Venetian Arsenal logistics, Song Dynasty monetary series
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="py-2 px-3 text-sky-400">SCN-04446 – SCN-05556</td>
-                    <td className={`py-2 px-3 font-sans font-semibold ${headingText}`}>Literature</td>
-                    <td className={`py-2 px-3 ${mutedText}`}>1,111</td>
-                    <td className={`py-2 px-3 font-sans ${mutedText}`}>
-                      Maharshi Panini Ashtadhyayi generative grammar, Homeric hexameter scansion, Dantean polysemy
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="py-2 px-3 text-sky-400">SCN-05557 – SCN-06667</td>
-                    <td className={`py-2 px-3 font-sans font-semibold ${headingText}`}>Computer Programming</td>
-                    <td className={`py-2 px-3 ${mutedText}`}>1,111</td>
-                    <td className={`py-2 px-3 font-sans ${mutedText}`}>
-                      Multi-language code synthesis (Rust, Python, TS, C++20, Go, Java, SQL) &amp; best-practice architecture
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="py-2 px-3 text-sky-400">SCN-06668 – SCN-07778</td>
-                    <td className={`py-2 px-3 font-sans font-semibold ${headingText}`}>Cybersecurity</td>
-                    <td className={`py-2 px-3 ${mutedText}`}>1,111</td>
-                    <td className={`py-2 px-3 font-sans ${mutedText}`}>
-                      Post-quantum ML-KEM-1024 (Kyber) hybrid TLS, eBPF LSM kernel sandboxing, OAuth 2.1 DPoP
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="py-2 px-3 text-emerald-400">SCN-07779 – SCN-08889</td>
-                    <td className={`py-2 px-3 font-sans font-semibold ${headingText}`}>
-                      Sacred &amp; Religious Studies (Strictly Conditional)
-                    </td>
-                    <td className={`py-2 px-3 ${mutedText}`}>1,111</td>
-                    <td className={`py-2 px-3 font-sans ${mutedText}`}>
-                      Activated ONLY on explicit religious query: Sanatan Dharma (Vedas, Upanishads, Puranas), Jainism, Islam, Christianity
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="py-2 px-3 text-amber-400">SCN-08890 – SCN-10000</td>
-                    <td className={`py-2 px-3 font-sans font-semibold ${headingText}`}>
-                      Astrology (Strictly Conditional)
-                    </td>
-                    <td className={`py-2 px-3 ${mutedText}`}>1,111</td>
-                    <td className={`py-2 px-3 font-sans ${mutedText}`}>
-                      Activated ONLY on explicit astrology query: Vedic Jyotish, Tarot, Sidereal &amp; Hellenistic Ephemeris
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
           </div>
         </div>
       )}

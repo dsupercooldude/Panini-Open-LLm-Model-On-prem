@@ -49,7 +49,7 @@ export class OllamaRuntime {
     if (!['http:', 'https:'].includes(parsed.protocol)) {
       throw new OllamaRuntimeError('OLLAMA_BASE_URL must use HTTP or HTTPS.', 500);
     }
-    this.baseUrl = parsed.toString().replace(/\/+$/, '');
+    this.baseUrl = parsed.toString().replace(/\/+$/, '').replace(/\/api$/i, '');
   }
 
   async status(): Promise<{

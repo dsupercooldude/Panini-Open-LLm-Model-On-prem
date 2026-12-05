@@ -75,3 +75,45 @@ export class SessionAuthenticator {
     }
   }
 }
+
+/**
+ * Normalizes a server bind host (e.g., PANINI_BIND_HOST) so values mistakenly
+ * supplied as full URLs like "http://127.0.0.1" or "https://127.0.0.1:3000/"
+ * resolve cleanly to a valid bind hostname ("127.0.0.1") instead of throwing
+ * `getaddrinfo ENOTFOUND`.
+ */
+export function normalizeBindHost(rawHost: string | undefined, fallback = '0.0.0.0'): string {
+  const trimmed = (rawHost || '').trim();
+  if (!trimmed) return fallback;
+
+  // Handle raw IPv6 literals like "::1" or "::" without a scheme
+  if (/^[0-9a-fA-F:]+$/.test(trimmed) && trimmed.includes(':')) {
+    return trimmed;
+  }
+
+  let candidate = trimmed;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+    try {
+      candidate = new URL(candidate).hostname;
+    } catch {
+      return fallback;
+    }
+  } else if (candidate.includes('/') || candidate.includes(':')) {
+    try {
+      candidate = new URL(`http://${candidate}`).hostname;
+    } catch {
+      return fallback;
+    }
+  }
+
+  // URL.hostname keeps brackets around IPv6 addresses (e.g. "[::1]")
+  if (candidate.startsWith('[') && candidate.endsWith(']')) {
+    candidate = candidate.slice(1, -1);
+  }
+
+  if (!candidate || !/^[a-zA-Z0-9._:-]+$/.test(candidate)) {
+    return fallback;
+  }
+  return candidate;
+}
+

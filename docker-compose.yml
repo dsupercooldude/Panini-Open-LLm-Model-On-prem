@@ -1,0 +1,318 @@
+# Panini On-Prem Offline AI Appliance — Complete Phase 1–4 Multi-Container Stack
+# 100% Free & Open-Source Models · Zero Paid APIs · Internal Feature/Model Load Balancing
+#
+# Quickstart: ./scripts/deploy-onprem.sh
+# Manual GPU: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+
+networks:
+  panini_mesh:
+    driver: bridge
+  sandbox_isolated:
+    driver: bridge
+    internal: true # Zero external internet egress for code execution container
+
+services:
+  # =========================================================================
+  # Internal L7 Load Balancer & Gateway (Entry Point on Port 3000)
+  # =========================================================================
+  gateway:
+    image: nginx:1.27-alpine
+    container_name: panini-gateway
+    restart: unless-stopped
+    ports:
+      - "${PANINI_PUBLIC_PORT:-3000}:3000"
+    volumes:
+      - ./docker/nginx/gateway.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      panini-app:
+        condition: service_healthy
+    networks:
+      - panini_mesh
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/gateway-health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # =========================================================================
+  # Core Application & Feature/Model-Aware Internal Orchestrator
+  # =========================================================================
+  panini-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: panini-app
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      PORT: "3000"
+      PANINI_BIND_HOST: "0.0.0.0"
+      PANINI_DB_PATH: "/app/data/panini.sqlite"
+      PANINI_GGUF_EXPORT_DIR: "/app/models/gguf-exports"
+      PANINI_ADMIN_USERNAME: ${PANINI_ADMIN_USERNAME:-admin}
+      PANINI_ADMIN_PASSWORD: ${PANINI_ADMIN_PASSWORD:-}
+      # Phase 1–4 Internal Load-Balanced Container Pools (comma-separated for multi-replica scaling)
+      OLLAMA_BASE_URL: "http://ollama-coder:11434"
+      PANINI_OLLAMA_CODER_URLS: ${PANINI_OLLAMA_CODER_URLS:-http://ollama-coder:11434}
+      PANINI_OLLAMA_REASONER_URLS: ${PANINI_OLLAMA_REASONER_URLS:-http://ollama-reasoner:11434}
+      PANINI_RAG_WORKER_URLS: ${PANINI_RAG_WORKER_URLS:-http://rag-worker:8001}
+      PANINI_SANDBOX_URLS: ${PANINI_SANDBOX_URLS:-http://sandbox-runner:8002}
+      PANINI_COMFYUI_URLS: ${PANINI_COMFYUI_URLS:-http://comfyui-gpu:8188}
+      PANINI_AUDIO_WORKER_URLS: ${PANINI_AUDIO_WORKER_URLS:-http://audio-worker:8003}
+      PANINI_MUSIC_WORKER_URLS: ${PANINI_MUSIC_WORKER_URLS:-http://music-worker:8005}
+      PANINI_TRAINER_URLS: ${PANINI_TRAINER_URLS:-http://lora-trainer:8004}
+      # Free Open-Source Models
+      PANINI_CODER_MODEL: ${PANINI_CODER_MODEL:-qwen2.5-coder:7b}
+      PANINI_REASONER_MODEL: ${PANINI_REASONER_MODEL:-deepseek-r1:8b}
+      PANINI_IMAGE_WORKFLOW_MODEL: ${PANINI_IMAGE_WORKFLOW_MODEL:-flux1-schnell-fp8.safetensors}
+      PANINI_VIDEO_WORKFLOW_MODEL: ${PANINI_VIDEO_WORKFLOW_MODEL:-ltx-video-2b-v0.9.5.safetensors}
+      PANINI_EMBEDDING_MODEL: ${PANINI_EMBEDDING_MODEL:-BAAI/bge-m3}
+      PANINI_RERANKER_MODEL: ${PANINI_RERANKER_MODEL:-BAAI/bge-reranker-v2-m3}
+      PANINI_KOKORO_VOICE: ${PANINI_KOKORO_VOICE:-af_heart}
+      PANINI_WHISPER_MODEL: ${PANINI_WHISPER_MODEL:-small}
+      PANINI_MUSIC_MODEL: ${PANINI_MUSIC_MODEL:-facebook/musicgen-small}
+      PANINI_LORA_BASE_MODEL: ${PANINI_LORA_BASE_MODEL:-unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit}
+      PANINI_VRAM_EVICTION: ${PANINI_VRAM_EVICTION:-1}
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+    depends_on:
+      ollama-coder:
+        condition: service_started
+      ollama-reasoner:
+        condition: service_started
+    networks:
+      - panini_mesh
+      - sandbox_isolated
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # =========================================================================
+  # Phase 1A: Dedicated Coding LLM Pool (Qwen2.5-Coder)
+  # =========================================================================
+  ollama-coder:
+    image: ollama/ollama:latest
+    container_name: panini-ollama-coder
+    restart: unless-stopped
+    environment:
+      OLLAMA_HOST: "0.0.0.0:11434"
+      OLLAMA_KEEP_ALIVE: "10m"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    volumes:
+      - ./models/ollama-coder:/root/.ollama
+    networks:
+      - panini_mesh
+
+  # =========================================================================
+  # Phase 1B: Dedicated Deep Reasoning & Chat LLM Pool (DeepSeek-R1)
+  # =========================================================================
+  ollama-reasoner:
+    image: ollama/ollama:latest
+    container_name: panini-ollama-reasoner
+    restart: unless-stopped
+    environment:
+      OLLAMA_HOST: "0.0.0.0:11434"
+      OLLAMA_KEEP_ALIVE: "10m"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    volumes:
+      - ./models/ollama-reasoner:/root/.ollama
+    networks:
+      - panini_mesh
+
+  # =========================================================================
+  # Phase 2A: Offline Vector DB (Qdrant) + Docling / bge-m3 / bge-reranker
+  # =========================================================================
+  qdrant:
+    image: qdrant/qdrant:v1.12.5
+    container_name: panini-qdrant
+    restart: unless-stopped
+    volumes:
+      - ./data/qdrant:/qdrant/storage
+    networks:
+      - panini_mesh
+
+  rag-worker:
+    build:
+      context: ./services/rag-worker
+      dockerfile: Dockerfile
+    container_name: panini-rag-worker
+    restart: unless-stopped
+    environment:
+      QDRANT_URL: "http://qdrant:6333"
+      HF_HOME: "/models/hf-cache"
+      EMBEDDING_MODEL: ${PANINI_EMBEDDING_MODEL:-BAAI/bge-m3}
+      RERANKER_MODEL: ${PANINI_RERANKER_MODEL:-BAAI/bge-reranker-v2-m3}
+      COLLECTION_NAME: "panini_local_docs"
+    volumes:
+      - ./models/hf-cache:/models/hf-cache
+      - ./data/docs:/data/docs
+    depends_on:
+      - qdrant
+    networks:
+      - panini_mesh
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health')\" || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  # =========================================================================
+  # Phase 2B: Network-Isolated Hardened Code Sandbox Runner
+  # =========================================================================
+  sandbox-runner:
+    build:
+      context: ./services/sandbox-runner
+      dockerfile: Dockerfile
+    container_name: panini-sandbox-runner
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 512m
+    networks:
+      - sandbox_isolated # Zero internet access
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health')\" || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # =========================================================================
+  # Phase 3A: Local ComfyUI GPU Media Worker (FLUX.1-schnell + LTX-Video + LoRA)
+  # =========================================================================
+  comfyui-gpu:
+    build:
+      context: ./services/comfyui-gpu
+      dockerfile: Dockerfile
+    container_name: panini-comfyui-gpu
+    restart: unless-stopped
+    environment:
+      COMFYUI_PORT: "8188"
+      COMFYUI_CPU_FALLBACK: ${PANINI_COMFYUI_CPU_FALLBACK:-1}
+    volumes:
+      - ./models/comfyui/checkpoints:/opt/ComfyUI/models/checkpoints
+      - ./models/comfyui/clip:/opt/ComfyUI/models/clip
+      - ./models/comfyui/vae:/opt/ComfyUI/models/vae
+      - ./models/comfyui/loras:/opt/ComfyUI/models/loras
+      - ./data/comfyui-output:/opt/ComfyUI/output
+    networks:
+      - panini_mesh
+
+  # =========================================================================
+  # Phase 3B: Local Audio Worker (Kokoro-82M TTS + faster-whisper STT)
+  # =========================================================================
+  audio-worker:
+    build:
+      context: ./services/audio-worker
+      dockerfile: Dockerfile
+    container_name: panini-audio-worker
+    restart: unless-stopped
+    environment:
+      HF_HOME: "/models/hf-cache"
+      WHISPER_MODEL: ${PANINI_WHISPER_MODEL:-small}
+      KOKORO_VOICE: ${PANINI_KOKORO_VOICE:-af_heart}
+    volumes:
+      - ./models/hf-cache:/models/hf-cache
+    networks:
+      - panini_mesh
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health')\" || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  # =========================================================================
+  # Phase 3C: Local Open-Weight Music Worker (MusicGen)
+  # =========================================================================
+  music-worker:
+    build:
+      context: ./services/music-worker
+      dockerfile: Dockerfile
+    container_name: panini-music-worker
+    restart: unless-stopped
+    environment:
+      HF_HOME: "/models/hf-cache"
+      MUSIC_MODEL: ${PANINI_MUSIC_MODEL:-facebook/musicgen-small}
+    volumes:
+      - ./models/hf-cache:/models/hf-cache
+    networks:
+      - panini_mesh
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8005/health')\" || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  # =========================================================================
+  # Phase 4: Local Unsloth LoRA Trainer & llama.cpp GGUF Exporter
+  # =========================================================================
+  lora-trainer:
+    build:
+      context: ./services/lora-trainer
+      dockerfile: Dockerfile
+    container_name: panini-lora-trainer
+    restart: unless-stopped
+    environment:
+      HF_HOME: "/models/hf-cache"
+      GGUF_EXPORT_DIR: "/models/gguf-exports"
+      LORA_ADAPTER_DIR: "/models/lora-adapters"
+      OLLAMA_REGISTER_URL: "http://ollama-coder:11434"
+    volumes:
+      - ./models/hf-cache:/models/hf-cache
+      - ./models/gguf-exports:/models/gguf-exports
+      - ./models/lora-adapters:/models/lora-adapters
+    networks:
+      - panini_mesh
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8004/health')\" || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  # =========================================================================
+  # Automated One-Shot Model Bootstrap Container (Zero Paid API Keys)
+  # =========================================================================
+  model-bootstrap:
+    image: alpine:3.21
+    container_name: panini-model-bootstrap
+    profiles: ["bootstrap"]
+    environment:
+      OLLAMA_CODER_URL: "http://ollama-coder:11434"
+      OLLAMA_REASONER_URL: "http://ollama-reasoner:11434"
+      PANINI_CODER_MODEL: ${PANINI_CODER_MODEL:-qwen2.5-coder:7b}
+      PANINI_REASONER_MODEL: ${PANINI_REASONER_MODEL:-deepseek-r1:8b}
+      PANINI_MUSIC_MODEL: ${PANINI_MUSIC_MODEL:-facebook/musicgen-small}
+      DOWNLOAD_MEDIA_WEIGHTS: ${DOWNLOAD_MEDIA_WEIGHTS:-1}
+      MODELS_DIR: "/models"
+    volumes:
+      - ./scripts:/scripts:ro
+      - ./models:/models
+    entrypoint: ["/bin/sh", "-c", "apk add --no-cache bash curl jq && bash /scripts/bootstrap-models.sh"]
+    networks:
+      - panini_mesh
+
+  # =========================================================================
+  # Automated Post-Deployment Verification Container
+  # =========================================================================
+  post-deploy-verifier:
+    image: alpine:3.21
+    container_name: panini-post-deploy-verifier
+    profiles: ["verify"]
+    environment:
+      PANINI_GATEWAY_URL: "http://gateway:3000"
+      REQUIRE_ALL_PHASES: ${REQUIRE_ALL_PHASES:-0}
+      PANINI_ADMIN_USERNAME: ${PANINI_ADMIN_USERNAME:-admin}
+      PANINI_ADMIN_PASSWORD: ${PANINI_ADMIN_PASSWORD:-}
+    volumes:
+      - ./scripts:/scripts:ro
+    entrypoint: ["/bin/sh", "-c", "apk add --no-cache bash curl jq && bash /scripts/post-deploy-verify.sh"]
+    networks:
+      - panini_mesh

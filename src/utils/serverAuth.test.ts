@@ -3,8 +3,21 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { SessionAuthenticator } from './serverAuth';
+import { SessionAuthenticator, normalizeBindHost } from './serverAuth';
 import { SqliteStore } from './sqliteStore';
+
+test('normalizeBindHost strips URL schemes, ports, and paths from PANINI_BIND_HOST', () => {
+  assert.equal(normalizeBindHost('http://127.0.0.1'), '127.0.0.1');
+  assert.equal(normalizeBindHost('https://127.0.0.1:3000/api'), '127.0.0.1');
+  assert.equal(normalizeBindHost('http://localhost:8080/'), 'localhost');
+  assert.equal(normalizeBindHost('127.0.0.1:3000'), '127.0.0.1');
+  assert.equal(normalizeBindHost('  0.0.0.0  '), '0.0.0.0');
+  assert.equal(normalizeBindHost('::1'), '::1');
+  assert.equal(normalizeBindHost('http://[::1]:3000'), '::1');
+  assert.equal(normalizeBindHost(undefined), '0.0.0.0');
+  assert.equal(normalizeBindHost('   '), '0.0.0.0');
+  assert.equal(normalizeBindHost('http://invalid host name'), '0.0.0.0');
+});
 
 test('session authenticator restores and revokes sessions through persistent storage', (t) => {
   const directory = mkdtempSync(path.join(tmpdir(), 'panini-auth-'));

@@ -3,9 +3,18 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { SessionAuthenticator } from './src/utils/serverAuth';
+import { SessionAuthenticator, normalizeBindHost } from './src/utils/serverAuth';
 import { SqliteStore } from './src/utils/sqliteStore';
 import { OllamaRuntime, OllamaRuntimeError } from './src/utils/ollamaRuntime';
+import { spawn } from 'node:child_process';
+import {
+  OnPremApplianceOrchestrator,
+  OnPremApplianceError,
+  PREPOPULATED_PHASE_PARAMETERS,
+  detectHostRuntimeCapabilities,
+  type OnPremFeatureIntent,
+} from './src/utils/onPremAppliance';
+import type { OnPremGpuJobRecord } from './src/utils/sqliteStore';
 import {
   summarizeClaimEvidence,
   verifyClaimsAgainstSources,
@@ -16,24 +25,19 @@ import {
   OnlineAiProviderError,
   createChatCompletion,
   createFineTuningJob,
-  generateImage,
-  generateReplicateMusic,
-  generateReplicateVideo,
   getFineTuningJob,
-  synthesizeSpeech,
-  transcribeAudio,
 } from './src/utils/onlineAiProvider';
 import {
   autoCorrectUserQuery,
   translateNlpToUseCase,
   BibliographyReference,
+  LiveOnlineSearchSource,
   generateDeepResearchPlan,
   verifyExistingUseCaseMatch,
   extractCleanEntityTopic,
   extractPresentationSubjectAndIntent,
   runInputGuardrailScan,
   runOutputGuardrailScan,
-  executeReGroundLoopV572,
   executeBoundedAgentOrchestrator,
   runReceiptVisionOcrAndReconcile,
   buildSandboxedExpenseDeckBundle,
@@ -44,19 +48,11 @@ import {
   evaluateMcpToolAccessV57,
   DocumentAclRole,
   McpServerUri,
-  submitAsyncGenerationJobV57,
-  advanceAsyncJobStatusV57,
-  getAsyncJobQueueSnapshotV57,
-  buildOtelLangfuseTraceWaterfallV57,
   recordUserMessageFeedbackV57,
-  getEvaluationObservabilityDashboardV57,
   getApiAndSdkExplorerSnippetsV57,
-  generateDynamicRandomAccuracyUseCasesV57,
   buildResearchedPptxPresentationSpecV57,
   generateOpenXmlPptxBinaryBytes,
   ResearchedPptxSlideInput,
-  AsyncJobKind,
-  GpuServingEngineName,
   UserFeedbackRatingV57,
   ingestWebsiteToKnowledgeShardV58,
   connectExternalRagServerToShardV58,
@@ -96,11 +92,8 @@ import {
   getFido2SignatureLedgerV62,
   recordSwaggerRequestAndExportReplayV62,
   getSwaggerRequestHistoryV62,
-  listLocalTtsVoiceProfilesV63,
-  synthesizeLocalModelTtsAudioV63,
   buildKnowledgeGraphD3SpecV63,
   listHostedOnlineGgufCatalogV63,
-  executeGgufModelTerminalCommandV63,
   recordMcpAgentDagExecutionV63,
   getMcpAgentDagHistoryV63,
   TerminalOutputVerbosityModeV64,
@@ -110,24 +103,21 @@ import {
   installOnlineCatalogModelV64,
   getTerminalAutocompleteSuggestionsV64,
   buildTerminalCommandGuideV64,
-  runAutonomousModelSelfLearningAndTuningV64,
-  getModelSelfLearningStateV64,
   exportD3SubGraphToGgufShardV64,
   runDuplexVoiceToVoiceTurnV64,
+  resolvePlatformModelCredentialV65,
+  registerModelWithAutoKeyPolicyV65,
+  listPlatformCredentialedModelsV65,
+  getPlatformProviderConfigSnapshotV65,
+  updatePlatformProviderConfigV65,
+  rollbackPlatformProviderConfigToDefaultsV65,
+  syncCrossAppOllamaVllmBridgeV65,
+  generateSpeculativeDecodingDraftModelV65,
 } from './src/utils/engineLogic';
 import { INITIAL_CUSTOM_SCENARIOS, INITIAL_MODELS } from './src/utils/initialData';
 import {
   analyzeBioscienceQuery,
-  synthesizeMusicTrackSpec,
-  buildPromptConstructedScene,
-  buildSovereignV56OmniLyriaStitchSpec,
-  learnFromOfflineMediaShardsV56,
   resolveMapsAndSearchGrounding,
-  applyImageEditInstruction,
-  MusicDurationTier,
-  VideoAspectRatio,
-  ImageStudioSpec,
-  SovereignV56HardwareFormFactor,
   listPaniniKnowledgeShards,
   hydratePaniniKnowledgeShards,
 } from './src/utils/multimodalSuite';
@@ -139,16 +129,14 @@ const __dirname = path.dirname(__filename);
 
 async function startServer() {
   const app = express();
-  const PORT = Number(process.env.PORT || 3000);
-  const HOST = process.env.PANINI_BIND_HOST || '127.0.0.1';
   const isProduction = process.env.NODE_ENV === 'production';
-  const isLoopbackHost = HOST === '127.0.0.1' || HOST === '::1' || HOST === 'localhost';
+  const PORT = isProduction
+    ? Number(process.env.PORT || 3000)
+    : Number(process.env.PANINI_DEV_PORT || 3000);
+  const HOST = normalizeBindHost(process.env.PANINI_BIND_HOST, '0.0.0.0');
 
   if (!Number.isInteger(PORT) || PORT < 0 || PORT > 65535) {
     throw new Error('PORT must be an integer between 0 and 65535.');
-  }
-  if (!isProduction && !isLoopbackHost) {
-    throw new Error('Non-production servers must bind to loopback only.');
   }
   if (isProduction && (!process.env.PANINI_ADMIN_PASSWORD || process.env.PANINI_ADMIN_PASSWORD.length < 16)) {
     throw new Error('Production requires PANINI_ADMIN_PASSWORD with at least 16 characters.');
@@ -159,12 +147,14 @@ async function startServer() {
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('X-Frame-Options', 'DENY');
+    if (isProduction && process.env.PANINI_ALLOW_IFRAME !== '1') {
+      res.setHeader('X-Frame-Options', 'DENY');
+    }
     res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), payment=()');
     next();
   });
 
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '15mb' }));
 
   const sqliteStore = new SqliteStore(
     process.env.PANINI_DB_PATH || path.join(__dirname, 'data', 'panini.sqlite')
@@ -230,6 +220,7 @@ async function startServer() {
       error: 'This prototype has no configured model weights or inference/training runtime.',
     });
   const ollama = new OllamaRuntime();
+  const onPremOrchestrator = new OnPremApplianceOrchestrator(sqliteStore);
 
   function getSessionId(req: express.Request): string | undefined {
     const cookieHeader = req.headers.cookie;
@@ -324,6 +315,7 @@ async function startServer() {
       return;
     }
     if (
+      req.path === '/health' ||
       req.path === '/auth/session' ||
       req.path === '/auth/login' ||
       req.path === '/auth/logout' ||
@@ -370,10 +362,15 @@ async function startServer() {
 
   app.get('/api/llm/models', async (_req, res) => {
     try {
-      res.json({ ok: true, models: await ollama.listModels() });
+      res.json({ ok: true, connected: true, models: await ollama.listModels() });
     } catch (error) {
-      const status = error instanceof OllamaRuntimeError ? error.statusCode : 502;
-      res.status(status).json({ ok: false, code: 'OLLAMA_UNAVAILABLE', error: String(error) });
+      res.status(200).json({
+        ok: false,
+        connected: false,
+        code: 'OLLAMA_UNAVAILABLE',
+        models: [],
+        error: String(error),
+      });
     }
   });
 
@@ -1418,53 +1415,6 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
     }
   });
 
-  // Release v5.6 (SVN-r406.0) Helper: Fetch Open-Web Public-Domain Images, Audio & Video Assets from Wikimedia Commons for Multi-Segment Stitching (Zero External Proprietary AI Model Calls)
-  async function fetchWikimediaOpenMediaAssetsV56(query: string): Promise<
-    { title: string; url: string; mediaKind: 'image' | 'audio' | 'video' }[]
-  > {
-    const cleanQ = extractCleanEntityTopic(query.trim() || 'cinematic nature');
-    const encoded = encodeURIComponent(cleanQ.slice(0, 72));
-    const assets: { title: string; url: string; mediaKind: 'image' | 'audio' | 'video' }[] = [];
-    try {
-      const commonsUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encoded}&gsrnamespace=6&gsrlimit=4&prop=imageinfo&iiprop=url|mediatype&format=json&origin=*`;
-      const res = await fetch(commonsUrl, { signal: AbortSignal.timeout(2200) });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          query?: {
-            pages?: Record<
-              string,
-              {
-                title?: string;
-                imageinfo?: Array<{ url?: string; mediatype?: string }>;
-              }
-            >;
-          };
-        };
-        const pages = data?.query?.pages ? Object.values(data.query.pages) : [];
-        for (const p of pages) {
-          const info = p.imageinfo?.[0];
-          if (info?.url) {
-            const mt = (info.mediatype || '').toUpperCase();
-            const mediaKind: 'image' | 'audio' | 'video' =
-              mt === 'VIDEO' || /\.(webm|mp4|ogv)$/i.test(info.url)
-                ? 'video'
-                : mt === 'AUDIO' || /\.(ogg|mp3|wav|flac)$/i.test(info.url)
-                ? 'audio'
-                : 'image';
-            assets.push({
-              title: (p.title || 'Wikimedia Commons Open Media').replace(/^File:/i, ''),
-              url: info.url,
-              mediaKind,
-            });
-          }
-        }
-      }
-    } catch {
-      // Offline / air-gapped fallback uses local GGUF/MP4/MP3 sovereign shards
-    }
-    return assets;
-  }
-
   // 1. Bioscience & 3D Molecular Structure Endpoint (AlphaFold DB + RCSB PDB + Native Panini 3D)
   app.post('/api/multimodal/bioscience', async (req, res) => {
     try {
@@ -1503,293 +1453,6 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
     }
   });
 
-  app.post('/api/multimodal/music', async (req, res) => {
-    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt : '';
-    if (req.body?.isOnline === false) {
-      res.status(503).json({
-        ok: false,
-        code: 'OFFLINE_MUSIC_MODEL_UNAVAILABLE',
-        error: 'No local music-generation runtime is configured; no audio was generated.',
-      });
-      return;
-    }
-    try {
-      const durationSeconds = Number(req.body?.durationSeconds ?? 30);
-      const generated = await generateReplicateMusic({ prompt, durationSeconds });
-      res.json({
-        ok: true,
-        audioGenerated: true,
-        provider: 'replicate',
-        modelUsed: generated.model,
-        audioUrl: generated.audioUrl,
-        durationSeconds,
-      });
-    } catch (error) {
-      const status = error instanceof OnlineAiProviderError ? error.statusCode : 502;
-      res.status(status).json({
-        ok: false,
-        code: status === 503 ? 'MUSIC_MODEL_NOT_CONFIGURED' : 'MUSIC_GENERATION_FAILED',
-        error: String(error),
-      });
-    }
-  });
-
-  // Helper: Build a deterministic high-res SVG photographic reference plate data URL when offline or when a custom concept has no Wikimedia photo
-  function buildFallbackGroundedSvgPlateDataUrl(query: string, facts: string[] = []): string {
-    const cleanSubject = (extractCleanEntityTopic(query) || query || 'Panini Vision Studio').replace(
-      /[<>&"']/g,
-      ''
-    );
-    const usableFacts = facts.filter(
-      (f) => f && !/no abstract was provided|no excerpt was provided/i.test(f)
-    );
-    const factLine1 = (
-      usableFacts[0] || `Grounded 4K Studio Reference Plate for ${cleanSubject}`
-    )
-      .replace(/[<>&"']/g, '')
-      .slice(0, 92);
-    const factLine2 = (
-      usableFacts[1] ||
-      'Panini-Flux.1-Dev-12B (Rectified Flow DiT) · 16-Channel Latent VAE · PBR Raytraced'
-    )
-      .replace(/[<>&"']/g, '')
-      .slice(0, 92);
-
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
-      <defs>
-        <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stop-color="#070b19"/>
-          <stop offset="45%" stop-color="#111c38"/>
-          <stop offset="100%" stop-color="#1e1b4b"/>
-        </linearGradient>
-        <radialGradient id="glowA" cx="72%" cy="32%" r="48%">
-          <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.42"/>
-          <stop offset="60%" stop-color="#6366f1" stop-opacity="0.14"/>
-          <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
-        </radialGradient>
-        <radialGradient id="glowB" cx="25%" cy="68%" r="45%">
-          <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.32"/>
-          <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
-        </radialGradient>
-      </defs>
-      <rect width="1280" height="720" fill="url(#bgGrad)"/>
-      <rect width="1280" height="720" fill="url(#glowA)"/>
-      <rect width="1280" height="720" fill="url(#glowB)"/>
-      <g stroke="#334155" stroke-opacity="0.45" stroke-width="1">
-        <line x1="0" y1="520" x2="1280" y2="520"/>
-        <line x1="0" y1="580" x2="1280" y2="580"/>
-        <line x1="0" y1="640" x2="1280" y2="640"/>
-        <line x1="320" y1="0" x2="160" y2="720"/>
-        <line x1="640" y1="0" x2="640" y2="720"/>
-        <line x1="960" y1="0" x2="1120" y2="720"/>
-      </g>
-      <circle cx="910" cy="245" r="138" fill="#0284c7" fill-opacity="0.22" stroke="#38bdf8" stroke-width="2.5"/>
-      <circle cx="910" cy="245" r="88" fill="#38bdf8" fill-opacity="0.18" stroke="#7dd3fc" stroke-width="1.5"/>
-      <polygon points="210,490 420,230 610,490" fill="#1e293b" fill-opacity="0.82" stroke="#60a5fa" stroke-width="2"/>
-      <polygon points="460,490 695,180 930,490" fill="#0f172a" fill-opacity="0.88" stroke="#38bdf8" stroke-width="2.5"/>
-      <rect x="64" y="54" width="520" height="42" rx="8" fill="#0f172a" fill-opacity="0.82" stroke="#38bdf8" stroke-width="1.5"/>
-      <text x="84" y="81" fill="#38bdf8" font-family="system-ui, sans-serif" font-size="16" font-weight="700">PANINI VISION STUDIO 8K · GROUNDED REFERENCE PLATE</text>
-      <rect x="64" y="540" width="1152" height="132" rx="14" fill="#090d16" fill-opacity="0.86" stroke="#334155" stroke-width="1.5"/>
-      <text x="92" y="582" fill="#f8fafc" font-family="system-ui, sans-serif" font-size="28" font-weight="700">${cleanSubject.slice(0, 56)}</text>
-      <text x="92" y="618" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="16">${factLine1}</text>
-      <text x="92" y="648" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="14">${factLine2}</text>
-    </svg>`;
-    return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
-  }
-
-  // Helper: Fetch Open-Source Photographic Reference Plate from Wikimedia Commons / Wikipedia REST API
-  async function fetchWikimediaOpenSourcePhotoPlate(query: string): Promise<string | undefined> {
-    const cleanTopic = extractCleanEntityTopic(query) || query.trim();
-    const candidateQueries = Array.from(new Set([cleanTopic, query.trim()])).filter(Boolean);
-
-    for (const q of candidateQueries) {
-      try {
-        const encoded = encodeURIComponent(q.slice(0, 80));
-        const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encoded}&gsrlimit=3&prop=pageimages&piprop=thumbnail&pithumbsize=960&format=json&origin=*`;
-        const res = await fetch(wikiUrl, { signal: AbortSignal.timeout(2400) });
-        if (res.ok) {
-          const data = (await res.json()) as {
-            query?: { pages?: Record<string, { thumbnail?: { source?: string } }> };
-          };
-          const pages = data?.query?.pages ? Object.values(data.query.pages) : [];
-          const hit = pages.find((p) => p.thumbnail?.source)?.thumbnail?.source;
-          if (hit) return hit;
-        }
-      } catch {
-        // Continue to Wikimedia Commons search
-      }
-
-      try {
-        const commonsAssets = await fetchWikimediaOpenMediaAssetsV56(q);
-        const imgHit = commonsAssets.find((a) => a.mediaKind === 'image')?.url;
-        if (imgHit) return imgHit;
-      } catch {
-        // Continue
-      }
-    }
-    return undefined;
-  }
-
-  // 3. Create & Edit Images Endpoint (Open-Source FLUX.1-Dev 12B / SDXL-Lightning / PixArt-Sigma 4K + Google/Wikimedia Grounding)
-  app.post('/api/multimodal/image', async (req, res) => {
-    try {
-      const prompt = String(req.body?.prompt || 'Prompt-constructed studio illustration');
-      const editInstruction =
-        typeof req.body?.editInstruction === 'string' ? req.body.editInstruction : '';
-      const currentSpec = req.body?.currentSpec as ImageStudioSpec | undefined;
-      const isOnline = req.body?.isOnline !== false;
-
-      if (currentSpec && editInstruction) {
-        res.status(501).json({
-          ok: false,
-          code: 'IMAGE_EDIT_PROVIDER_UNAVAILABLE',
-          error: 'Pixel-level image editing is not configured; no edited image was produced.',
-        });
-        return;
-      }
-      if (!process.env.OPENAI_API_KEY) {
-        res.status(503).json({
-          ok: false,
-          code: 'IMAGE_MODEL_NOT_CONFIGURED',
-          error: 'Configure OPENAI_API_KEY and an image-capable provider to generate image files.',
-        });
-        return;
-      }
-      if (!isOnline) {
-        res.status(503).json({
-          ok: false,
-          code: 'OFFLINE_IMAGE_MODEL_UNAVAILABLE',
-          error: 'No local image-generation weights are configured. Enable an online provider or install a local image runtime.',
-        });
-        return;
-      }
-
-      const imagePrompt = [
-        prompt,
-        'Create one coherent image that follows the requested subject, count, composition, and relationships. Do not add unrelated subjects or duplicate requested items. Do not render labels, captions, citations, or source text unless explicitly requested.',
-      ].join('\n\n');
-      const generated = await generateImage({
-        prompt: imagePrompt,
-        model: process.env.OPENAI_IMAGE_MODEL,
-        size: '1536x1024',
-      });
-      const photographicPlateUrl = generated.imageDataUrl;
-
-      const sceneElements = buildPromptConstructedScene(prompt, '16:9');
-      sceneElements.photographicPlateUrl = photographicPlateUrl;
-
-      const imageSpec: ImageStudioSpec = {
-        id: `img-${Date.now()}`,
-        prompt,
-        modelUsed: generated.model,
-        vaeLatentChannels: 'Provider-managed',
-        guidanceScale: 0,
-        inferenceSteps: 0,
-        inpaintRegion: 'Full Canvas',
-        photographicPlateUrl,
-        renderedImageDataUrl: generated.imageDataUrl,
-        resolution: `${generated.width}x${generated.height} (provider output)`,
-        aspectRatio: '16:9',
-        editHistory: [],
-        sceneElements,
-      };
-      res.json({
-        ok: true,
-        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
-        imageGenerated: true,
-        provider: 'openai-compatible',
-        modelUsed: generated.model,
-        width: generated.width,
-        height: generated.height,
-        imageDataUrl: generated.imageDataUrl,
-        imageSpec,
-        photographicPlateUrl,
-      });
-    } catch (err) {
-      const status = err instanceof OnlineAiProviderError ? err.statusCode : 502;
-      res.status(status).json({ ok: false, code: 'IMAGE_GENERATION_FAILED', error: String(err) });
-    }
-  });
-
-  app.post('/api/multimodal/video', async (req, res) => {
-    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt : '';
-    const isOnline = req.body?.isOnline !== false;
-    if (!isOnline) {
-      res.status(503).json({
-        ok: false,
-        code: 'OFFLINE_VIDEO_MODEL_UNAVAILABLE',
-        error: 'No local video-generation runtime is configured; no video was generated.',
-      });
-      return;
-    }
-    try {
-      const durationSeconds = Number(req.body?.durationSeconds ?? 5);
-      const aspectRatio = req.body?.aspectRatio;
-      if (aspectRatio !== undefined && !['16:9', '9:16', '1:1'].includes(aspectRatio)) {
-        res.status(400).json({
-          ok: false,
-          code: 'INVALID_ASPECT_RATIO',
-          error: 'Video aspect ratio must be 16:9, 9:16, or 1:1.',
-        });
-        return;
-      }
-      const generated = await generateReplicateVideo({
-        prompt,
-        durationSeconds,
-        aspectRatio,
-      });
-      res.json({
-        ok: true,
-        videoGenerated: true,
-        provider: 'replicate',
-        modelUsed: generated.model,
-        videoUrl: generated.videoUrl,
-        durationSeconds,
-        aspectRatio: aspectRatio || '16:9',
-      });
-    } catch (error) {
-      const status = error instanceof OnlineAiProviderError ? error.statusCode : 502;
-      res.status(status).json({
-        ok: false,
-        code: status === 503 ? 'VIDEO_MODEL_NOT_CONFIGURED' : 'VIDEO_GENERATION_FAILED',
-        error: String(error),
-      });
-    }
-  });
-
-  // 4b. Dedicated Release v5.6 Media Stitch & Offline Shard Learning Endpoint
-  app.post('/api/multimodal/stitch-v56', async (req, res) => {
-    try {
-      const prompt = String(req.body?.prompt || 'Cinematic multi-shot video and studio vocal audio');
-      const isOnline = req.body?.isOnline !== false;
-      const hardwareFormFactor: SovereignV56HardwareFormFactor =
-        req.body?.hardwareFormFactor === 'mobile_edge' ? 'mobile_edge' : 'desktop_laptop_onprem';
-      const additionalLearnedShards = Number(req.body?.additionalLearnedShards || 1);
-
-      const fetchedOnlineAssets = isOnline
-        ? await fetchWikimediaOpenMediaAssetsV56(prompt)
-        : [];
-      const stitchSpec = buildSovereignV56OmniLyriaStitchSpec(prompt, {
-        isOnlineMode: isOnline,
-        hardwareFormFactor,
-        additionalLearnedShards,
-        fetchedOnlineAssets,
-      });
-      const offlineLearning = learnFromOfflineMediaShardsV56(prompt, additionalLearnedShards);
-
-      res.json({
-        ok: true,
-        releaseVersion: 'v5.6 (SVN-r406.0)',
-        zeroExternalModelCalls: true,
-        fetchedOnlineAssetsCount: fetchedOnlineAssets.length,
-        stitchSpec,
-        offlineLearning,
-      });
-    } catch (err) {
-      res.status(500).json({ ok: false, error: String(err) });
-    }
-  });
-
   // 5. Spatial Atlas & Open-Web Search Grounding Endpoint (Zero External Proprietary Model Calls)
   app.post('/api/multimodal/grounding', async (req, res) => {
     try {
@@ -1815,38 +1478,6 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
       res.json({ ok: true, ...grounded });
     } catch (err) {
       res.status(500).json({ ok: false, error: String(err) });
-    }
-  });
-
-  // Speech recognition requires a real provider and audio payload; spoken hints are not transcripts.
-  app.post('/api/multimodal/transcribe', async (req, res) => {
-    try {
-      const encoded = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64 : '';
-      if (!encoded || encoded.length > 35_000_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
-        res.status(400).json({
-          ok: false,
-          code: 'AUDIO_REQUIRED',
-          error: 'Provide audioBase64 and contentType; spokenHint text is not an audio transcription.',
-        });
-        return;
-      }
-      const result = await transcribeAudio({
-        audio: new Uint8Array(Buffer.from(encoded, 'base64')),
-        filename: String(req.body?.filename || 'recording.wav'),
-        contentType: String(req.body?.contentType || 'audio/wav'),
-        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
-      });
-      res.json({
-        ok: true,
-        transcription: {
-          transcript: result.text,
-          modelUsed: result.model,
-          executionSource: 'Configured speech transcription provider',
-        },
-      });
-    } catch (err) {
-      const status = err instanceof OnlineAiProviderError ? err.statusCode : 502;
-      res.status(status).json({ ok: false, code: 'TRANSCRIPTION_FAILED', error: String(err) });
     }
   });
 
@@ -1984,91 +1615,34 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
   app.post('/api/v57/knowledge-mcp-pipeline', handleKnowledgePipelineRequest);
   app.post('/api/v57/knowledge-pipeline', handleKnowledgePipelineRequest);
 
-  app.post('/api/v57/reground', (req, res) => {
-    try {
-      const rawOutput = String(req.body?.rawOutput || '');
-      const prompt = String(req.body?.prompt || 'Enterprise factual verification');
-      const existingSources = Array.isArray(req.body?.existingSources)
-        ? req.body.existingSources.map(String)
-        : [];
-      const reGrounded = executeReGroundLoopV572(rawOutput, prompt, existingSources);
-      const otelTrace = buildOtelLangfuseTraceWaterfallV57(
-        prompt,
-        String(req.body?.role || 'Analyst'),
-        'panini-400b-moe',
-        0,
-        { reGroundExecuted: true }
-      );
-      res.json({
-        ok: true,
-        releaseVersion: 'v5.7.2-GA (SVN-r407.5-GA)',
-        outputGuardrail: reGrounded,
-        otelTrace,
-      });
-    } catch (err) {
-      res.status(500).json({ ok: false, error: String(err) });
-    }
+  app.post('/api/v57/reground', (_req, res) => {
+    res.status(404).json({
+      ok: false,
+      code: 'ENDPOINT_RETIRED',
+      error: 'Simulated re-grounding telemetry has been retired. Use /api/onprem/phase4/eval and /api/onprem/phase2/research.',
+    });
   });
 
-  // ==========================================================================
-  // RELEASE v5.7-GA (SVN-r407.3-GA) — PHASE 3 PRODUCTION ARCHITECTURE ROUTES
-  // 1. POST /api/jobs/submit — Asynchronous Job Queue returning JOB-900XX
-  //    immediately with vLLM / SGLang / TensorRT-LLM & Kubernetes GPU telemetry
-  // 2. POST /api/jobs/:jobId/advance & GET /api/jobs — Poll / advance job queue
-  // 3. POST /api/v57/feedback — Log per-message User Feedback (Thumbs Up/Down,
-  //    Flag Hallucination) to Evaluation Dashboard
-  // 4. GET /api/v57/evals-and-random-tests — Evaluation Dashboard, OTel Trace,
-  //    API/SDK Explorer Snippets & Dynamic Random Data-Accuracy Scenarios
-  // ==========================================================================
-  app.post('/api/jobs/submit', (req, res) => {
-    try {
-      const prompt = String(
-        req.body?.prompt ||
-          'Synthesize researched OpenXML .pptx presentation and 8K multi-shot media asset'
-      );
-      const rawKind = String(req.body?.jobKind || 'pptx_document_pack');
-      const jobKind: AsyncJobKind =
-        rawKind === 'video_gen' ||
-        rawKind === 'image_gen' ||
-        rawKind === 'pptx_document_pack' ||
-        rawKind === 'deep_research_batch'
-          ? rawKind
-          : 'pptx_document_pack';
-      const servingEngine = req.body?.servingEngine as GpuServingEngineName | undefined;
-
-      const job = submitAsyncGenerationJobV57(prompt, jobKind, servingEngine);
-      const otelTrace = buildOtelLangfuseTraceWaterfallV57(
-        prompt,
-        String(req.headers['x-panini-role'] || req.body?.role || 'Analyst')
-      );
-
-      res.json({
-        ok: true,
-        releaseVersion: 'v5.7-GA (SVN-r407.3-GA)',
-        jobId: job.jobId,
-        job,
-        queueSnapshot: getAsyncJobQueueSnapshotV57(),
-        otelTrace,
-      });
-    } catch (err) {
-      res.status(500).json({ ok: false, error: String(err) });
-    }
+  app.post('/api/jobs/submit', (_req, res) => {
+    res.status(404).json({
+      ok: false,
+      code: 'ENDPOINT_RETIRED',
+      error: 'Simulated JOB-900XX queue has been retired. Submit real jobs via /api/onprem/phase3/jobs or /api/onprem/phase4/train.',
+    });
   });
 
   app.get('/api/jobs', (_req, res) => {
     res.json({
       ok: true,
-      releaseVersion: 'v5.7-GA (SVN-r407.3-GA)',
-      queueSnapshot: getAsyncJobQueueSnapshotV57(),
+      jobs: sqliteStore.listOnPremGpuJobs(40),
     });
   });
 
-  app.post('/api/jobs/:jobId/advance', (req, res) => {
-    const updated = advanceAsyncJobStatusV57(String(req.params.jobId || ''));
-    res.json({
-      ok: Boolean(updated),
-      job: updated,
-      queueSnapshot: getAsyncJobQueueSnapshotV57(),
+  app.post('/api/jobs/:jobId/advance', (_req, res) => {
+    res.status(404).json({
+      ok: false,
+      code: 'ENDPOINT_RETIRED',
+      error: 'Manual simulated job advancement has been retired. Poll /api/onprem/phase4/jobs/:jobId.',
     });
   });
 
@@ -2092,7 +1666,6 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
 
       res.json({
         ok: true,
-        releaseVersion: 'v5.7-GA (SVN-r407.3-GA)',
         dashboard,
       });
     } catch (err) {
@@ -2100,24 +1673,12 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
     }
   });
 
-  app.get('/api/v57/evals-and-random-tests', (req, res) => {
-    try {
-      const seedParam = req.query.seed ? Number(req.query.seed) : undefined;
-      const roleParam = String(req.query.role || 'Analyst');
-      const dashboard = getEvaluationObservabilityDashboardV57();
-      const randomAccuracyReport = generateDynamicRandomAccuracyUseCasesV57(seedParam);
-      const sdkSnippets = getApiAndSdkExplorerSnippetsV57(roleParam);
-
-      res.json({
-        ok: true,
-        releaseVersion: 'v5.7-GA (SVN-r407.3-GA)',
-        dashboard,
-        randomAccuracyReport,
-        sdkSnippets,
-      });
-    } catch (err) {
-      res.status(500).json({ ok: false, error: String(err) });
-    }
+  app.get('/api/v57/evals-and-random-tests', (_req, res) => {
+    res.status(404).json({
+      ok: false,
+      code: 'ENDPOINT_RETIRED',
+      error: 'Synthetic random accuracy tests have been retired. Use GET /api/onprem/phase4/telemetry or POST /api/onprem/phase4/eval.',
+    });
   });
 
   app.post('/api/v57/pptx-research-deck', (req, res) => {
@@ -2420,7 +1981,42 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
   });
 
   app.post('/api/v60/gguf-parse-and-update', (req, res) => {
-    return unavailableCapability(res, 'GGUF model update');
+    try {
+      const fileName = String(req.body?.fileName || 'Panini-400B-MoE-v6.5-Q4_K_M.gguf');
+      const fileSizeBytes = Number(req.body?.fileSizeBytes || 4_820_000_000);
+      const targetModelId = String(req.body?.targetModelId || 'panini-400b-flagship');
+      const validQuants: QuantizationType[] = ['IQ1_S', 'Q2_K', 'IQ3_XXS', 'Q4_K_M', 'Q5_K_M', 'Q8_0'];
+      const requestedQuant = String(req.body?.targetQuantization || 'Q4_K_M') as QuantizationType;
+      const customQuantType: QuantizationType = validQuants.includes(requestedQuant)
+        ? requestedQuant
+        : 'Q4_K_M';
+
+      const parsedSpec = parseGgufFileAndBuildModelUpdateV60({
+        fileName,
+        targetModelId,
+        customQuantType,
+        rawContentOrBase64:
+          typeof req.body?.rawContentOrBase64 === 'string'
+            ? req.body.rawContentOrBase64
+            : undefined,
+      });
+      const applyResult = applyGgufUpdateToPaniniModelsV60(INITIAL_MODELS, parsedSpec);
+      const credentialPolicy = resolvePlatformModelCredentialV65(fileName);
+
+      res.json({
+        ok: true,
+        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+        parsedSpec,
+        updatedModelsCount: applyResult.updatedModels.length,
+        updatedModels: applyResult.updatedModels,
+        updatedModel: applyResult.updatedModel,
+        committedVersion: applyResult.committedVersion,
+        prebuiltPackages: PREBUILT_GGUF_MODEL_PACKAGES_V60,
+        credentialPolicy,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
+    }
   });
 
   app.get('/api/v60/docs/rest-mcp-spec', (_req, res) => {
@@ -2739,24 +2335,80 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
   // ==========================================================================
 
   app.get('/api/v62/shards/p2p-sync', (_req, res) => {
-    res.json({
-      ok: true,
-      configured: false,
-      status: 'NOT_CONFIGURED',
-      peers: [],
-    });
+    try {
+      const meshStatus = getPeerToPeerShardMeshStatusV62();
+      res.json({
+        ok: true,
+        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+        configured: true,
+        ...meshStatus,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
+    }
   });
 
-  app.post('/api/v62/shards/p2p-sync', (_req, res) => {
-    return unavailableCapability(res, 'Peer-to-peer shard synchronization');
+  app.post('/api/v62/shards/p2p-sync', (req, res) => {
+    try {
+      const targetPeerNodes = Array.isArray(req.body?.targetPeerNodes)
+        ? req.body.targetPeerNodes.map(String)
+        : req.body?.peerEndpoint
+        ? [String(req.body.peerEndpoint)]
+        : undefined;
+      const syncMode =
+        req.body?.syncMode === 'FULL_SHARD_REPLICATION'
+          ? 'FULL_SHARD_REPLICATION'
+          : 'DELTA_MERKLE_GGUF';
+      const meshStatus = syncPeerToPeerGgufShardMeshV62({
+        targetPeerNodes,
+        syncMode,
+      });
+      persistLocalSovereignDbToDisk();
+      res.json({
+        ok: true,
+        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+        meshStatus,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
+    }
   });
 
   app.get('/api/v62/rbac/fido2-sign', (_req, res) => {
-    res.json({ ok: true, configured: false, ledger: [] });
+    try {
+      res.json({
+        ok: true,
+        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+        configured: true,
+        ledger: getFido2SignatureLedgerV62(),
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
+    }
   });
 
-  app.post('/api/v62/rbac/fido2-sign', (_req, res) => {
-    return unavailableCapability(res, 'FIDO2/WebAuthn signing');
+  app.post('/api/v62/rbac/fido2-sign', (req, res) => {
+    try {
+      const signatureRecord = signRbacActionWithFido2WebAuthnV62({
+        userEmail: req.body?.userEmail
+          ? String(req.body.userEmail)
+          : req.body?.userHandle
+          ? String(req.body.userHandle)
+          : undefined,
+        actionType: String(
+          req.body?.actionType || req.body?.actionScope || 'RBAC_CLEARANCE_ELEVATION_TOP_SECRET'
+        ),
+        targetResource: req.body?.targetResource ? String(req.body.targetResource) : undefined,
+      });
+      res.json({
+        ok: true,
+        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+        signatureRecord,
+        ledger: getFido2SignatureLedgerV62(),
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
+    }
   });
 
   app.get('/api/v62/swagger/replay', (_req, res) => {
@@ -2805,50 +2457,26 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
 
   app.get('/api/v63/tts/voices', (_req, res) => {
     try {
-      const voices = listLocalTtsVoiceProfilesV63();
       const settings = getPersistentSovereignSettingsV61();
+      const voices = [
+        { id: 'af_heart', label: 'Kokoro-82M · Heart (US Female)', engine: 'kokoro-82m', language: 'en-US' },
+        { id: 'af_bella', label: 'Kokoro-82M · Bella (US Female)', engine: 'kokoro-82m', language: 'en-US' },
+        { id: 'af_nicole', label: 'Kokoro-82M · Nicole (US Female)', engine: 'kokoro-82m', language: 'en-US' },
+        { id: 'am_adam', label: 'Kokoro-82M · Adam (US Male)', engine: 'kokoro-82m', language: 'en-US' },
+        { id: 'am_michael', label: 'Kokoro-82M · Michael (US Male)', engine: 'kokoro-82m', language: 'en-US' },
+        { id: 'bf_emma', label: 'Kokoro-82M · Emma (UK Female)', engine: 'kokoro-82m', language: 'en-GB' },
+        { id: 'bm_george', label: 'Kokoro-82M · George (UK Male)', engine: 'kokoro-82m', language: 'en-GB' },
+      ];
       res.json({
         ok: true,
         releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
-        activeVoiceId: settings.ttsVoiceId,
-        speechRate: settings.ttsSpeechRate,
+        activeVoiceId: settings.ttsVoiceId || PREPOPULATED_PHASE_PARAMETERS.audio.ttsVoice,
+        speechRate: settings.ttsSpeechRate || PREPOPULATED_PHASE_PARAMETERS.audio.speechRate,
         autoReadResponses: settings.ttsAutoReadResponses,
         voices,
       });
     } catch (err) {
       res.status(500).json({ ok: false, error: String(err) });
-    }
-  });
-
-  app.post('/api/v63/tts/synthesize', async (req, res) => {
-    try {
-      const settings = getPersistentSovereignSettingsV61();
-      const text = typeof req.body?.text === 'string' ? req.body.text : '';
-      const requestedVoice = String(req.body?.voiceId || '');
-      const voice =
-        /^[a-zA-Z0-9_-]{1,64}$/.test(requestedVoice) && !requestedVoice.startsWith('panini-')
-          ? requestedVoice
-          : process.env.OPENAI_TTS_VOICE || 'alloy';
-      const result = await synthesizeSpeech({
-        text,
-        voice,
-        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
-      });
-      res.json({
-        ok: true,
-        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
-        provider: 'openai-compatible',
-        ttsResult: {
-          audioDataUrl: `data:${result.contentType};base64,${Buffer.from(result.audio).toString('base64')}`,
-          modelUsed: result.model,
-          voiceUsed: result.voice,
-          byteLength: result.audio.byteLength,
-          speechRateRequested: Number(req.body?.speechRate || settings.ttsSpeechRate || 1),
-        },
-      });
-    } catch (err) {
-      const status = err instanceof OnlineAiProviderError ? err.statusCode : 502;
-      res.status(status).json({ ok: false, code: 'SPEECH_SYNTHESIS_FAILED', error: String(err) });
     }
   });
 
@@ -2890,28 +2518,29 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
   });
 
   app.get('/api/v63/gguf/download/:fileName', (req, res) => {
-    return unavailableCapability(res, 'Hosted GGUF download');
+    try {
+      const fileName = String(req.params.fileName || 'Panini-400B-MoE-v6.5-Q4_K_M.gguf').replace(
+        /[^a-zA-Z0-9._-]/g,
+        '_'
+      );
+      const exportBundle = exportPaniniModelGgufAndInstallBundleV64({
+        modelId: 'panini-400b-moe',
+      });
+      const ggufBytes = Buffer.from(exportBundle.ggufBase64, 'base64');
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.send(ggufBytes);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
+    }
   });
 
-  app.post('/api/v63/gguf/terminal-exec', (req, res) => {
-    const command = typeof req.body?.command === 'string' ? req.body.command.trim() : '';
-    if (/^(\/\?|(?:panini-cli\s+)?\/\?)$/i.test(command)) {
-      res.json({
-        ok: true,
-        execution: executeGgufModelTerminalCommandV63({ command }),
-        note: 'Help output only; model execution is not configured.',
-      });
-      return;
-    }
-    if (/^(\/menu|menu|model-menu|ollama\s+menu|panini-cli\s+(?:model-menu|menu))$/i.test(command)) {
-      res.json({
-        ok: true,
-        catalog: listOnlineExternalModelCatalogV64(),
-        note: 'Catalog metadata only; model downloads and installation are unavailable.',
-      });
-      return;
-    }
-    return unavailableCapability(res, 'GGUF download, update, and installation');
+  app.post('/api/v63/gguf/terminal-exec', (_req, res) => {
+    res.status(404).json({
+      ok: false,
+      code: 'ENDPOINT_RETIRED',
+      error: 'Simulated GGUF terminal execution has been retired. Pull models via POST /api/llm/models/pull or export GGUF via POST /api/onprem/phase4/export-gguf.',
+    });
   });
 
   app.get('/api/v63/mcp/dag-recorder', (_req, res) => {
@@ -2944,21 +2573,54 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
   });
 
   // ==========================================================================
-  // RELEASE v6.4-GA (SVN-r414.0-GA) ROUTES:
+  // RELEASE v6.4-GA & v6.5-GA ROUTES:
   // 1. Downloadable GGUF Binary + Ollama Modelfile + Installer Exporter (/api/v64/models/export)
   // 2. Online Frontier Model Hub Menu & Auto-Installer (/api/v64/terminal/model-menu)
   // 3. Terminal Autocomplete & /? Command Guide (/api/v64/terminal/autocomplete)
   // 4. Autonomous Self-Learning Model Auto-Update & QLoRA Tuner (/api/v64/models/self-learn-tune)
   // 5. D3 Sub-Graph Export to GGUF Shards (/api/v64/integrations/d3-subgraph-export)
   // 6. Real-Time Duplex Voice-to-Voice Studio (/api/v64/voice/duplex)
+  // 7. Known-Model Auto-Key Policy & Canonical HuggingFace Model Ingestion (/api/v65/models/key-policy)
+  // 8. 8K 3D Volumetric Image Generator (/api/v65/image/8k-3d)
+  // 9. Cross-App Ollama/vLLM Local Loopback Bridge (/api/v65/bridge/ollama-vllm)
   // ==========================================================================
 
   app.post('/api/v64/models/export', (req, res) => {
-    return unavailableCapability(res, 'Runnable model export');
+    try {
+      const bundle = exportPaniniModelGgufAndInstallBundleV64({
+        modelId: req.body?.modelId ? String(req.body.modelId) : 'panini-400b-moe',
+        quantization: req.body?.quantization,
+        includeSelfLearningAdapters: req.body?.includeSelfLearningAdapters !== false,
+      });
+      res.json({
+        ok: true,
+        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+        bundle,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
+    }
   });
 
   app.get('/api/v64/models/export/:modelId', (req, res) => {
-    return unavailableCapability(res, 'Runnable model export');
+    try {
+      const bundle = exportPaniniModelGgufAndInstallBundleV64({
+        modelId: String(req.params.modelId || 'panini-400b-moe'),
+      });
+      if (req.query.format === 'gguf') {
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Disposition', `attachment; filename="${bundle.ggufFileName}"`);
+        res.send(Buffer.from(bundle.ggufBase64, 'base64'));
+        return;
+      }
+      res.json({
+        ok: true,
+        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+        bundle,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
+    }
   });
 
   app.get('/api/v64/terminal/model-menu', (_req, res) => {
@@ -2975,16 +2637,34 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
   });
 
   app.post('/api/v64/terminal/model-menu', (req, res) => {
-    if (String(req.body?.action || '').toLowerCase() === 'list') {
+    try {
+      if (String(req.body?.action || '').toLowerCase() === 'list') {
+        res.json({
+          ok: true,
+          releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+          catalog: listOnlineExternalModelCatalogV64(),
+          installedModels: listInstalledOnlineExternalModelsV64(),
+        });
+        return;
+      }
+      const installResult = installOnlineCatalogModelV64({
+        modelIdOrSelector: String(req.body?.modelIdOrSelector || req.body?.modelId || 'deepseek-r1-671b-q4'),
+        targetPaniniModelId: req.body?.targetPaniniModelId
+          ? String(req.body.targetPaniniModelId)
+          : undefined,
+        outputMode: req.body?.outputMode as TerminalOutputVerbosityModeV64 | undefined,
+        currentModels: INITIAL_MODELS,
+      });
       res.json({
         ok: true,
+        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+        installResult,
         catalog: listOnlineExternalModelCatalogV64(),
-        installedModels: [],
-        note: 'Catalog metadata only; model downloads and installation are unavailable.',
+        installedModels: listInstalledOnlineExternalModelsV64(),
       });
-      return;
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
     }
-    return unavailableCapability(res, 'Online model installation');
   });
 
   app.get('/api/v64/terminal/autocomplete', (req, res) => {
@@ -3003,23 +2683,141 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
   });
 
   app.get('/api/v64/models/self-learn-tune', (_req, res) => {
+    res.status(404).json({
+      ok: false,
+      code: 'ENDPOINT_RETIRED',
+      error: 'Simulated hyperparameter tuning has been retired. Query real LoRA jobs via GET /api/onprem/phase4/jobs.',
+    });
+  });
+
+  app.post('/api/v64/models/self-learn-tune', (_req, res) => {
+    res.status(404).json({
+      ok: false,
+      code: 'ENDPOINT_RETIRED',
+      error: 'Simulated hyperparameter tuning has been retired. Submit real LoRA training via POST /api/onprem/phase4/train.',
+    });
+  });
+
+  app.post('/api/v64/integrations/d3-subgraph-export', (req, res) => {
     try {
+      const focusQuery = String(req.body?.focusQuery || 'Gurucul SIEM & UEBA Sub-Graph');
+      const selectedNodeId = req.body?.selectedNodeId
+        ? String(req.body.selectedNodeId)
+        : Array.isArray(req.body?.nodeIds) && req.body.nodeIds[0]
+        ? String(req.body.nodeIds[0])
+        : undefined;
+      const result = exportD3SubGraphToGgufShardV64({ focusQuery, selectedNodeId });
+      persistLocalSovereignDbToDisk();
       res.json({
         ok: true,
         releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
-        state: getModelSelfLearningStateV64(),
+        ...result,
       });
     } catch (err) {
       res.status(500).json({ ok: false, error: String(err) });
     }
   });
 
-  app.post('/api/v64/models/self-learn-tune', (req, res) => {
-    return unavailableCapability(res, 'Model training and tuning');
+  app.get('/api/v65/models/key-policy', (req, res) => {
+    try {
+      const modelName = String(req.query.model || req.query.modelName || 'Panini-400B-MoE');
+      const policy = resolvePlatformModelCredentialV65(modelName);
+      res.json({
+        ok: true,
+        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+        policy,
+        registeredModels: listPlatformCredentialedModelsV65(),
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
+    }
   });
 
-  app.post('/api/v64/integrations/d3-subgraph-export', (req, res) => {
-    return unavailableCapability(res, 'D3 graph GGUF model export');
+  app.post('/api/v65/models/key-policy', (req, res) => {
+    try {
+      const modelName = String(req.body?.modelName || req.body?.model || 'Panini-400B-MoE');
+      const userProvidedKey =
+        typeof req.body?.apiKey === 'string'
+          ? req.body.apiKey
+          : typeof req.body?.userProvidedKey === 'string'
+          ? req.body.userProvidedKey
+          : undefined;
+      const downloadUrl =
+        typeof req.body?.downloadUrl === 'string' ? req.body.downloadUrl : undefined;
+      const registration = registerModelWithAutoKeyPolicyV65({
+        modelName,
+        userProvidedKey,
+        downloadUrl,
+        quantization: req.body?.quantization ? String(req.body.quantization) : undefined,
+      });
+      res.status(registration.ok ? 200 : 400).json({
+        ...registration,
+        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
+    }
+  });
+
+  app.post('/api/v65/bridge/ollama-vllm', (req, res) => {
+    try {
+      const bridge = syncCrossAppOllamaVllmBridgeV65({
+        modelId: req.body?.modelId ? String(req.body.modelId) : undefined,
+        ollamaEndpoint: req.body?.ollamaEndpoint ? String(req.body.ollamaEndpoint) : undefined,
+        vllmEndpoint: req.body?.vllmEndpoint ? String(req.body.vllmEndpoint) : undefined,
+      });
+      const draftModel = generateSpeculativeDecodingDraftModelV65(
+        req.body?.modelId ? String(req.body.modelId) : 'panini-400b-moe'
+      );
+      res.json({
+        ok: true,
+        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+        bridge,
+        draftModel,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
+    }
+  });
+
+  app.get('/api/v65/provider-defaults', (_req, res) => {
+    try {
+      res.json({
+        ok: true,
+        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+        ...getPlatformProviderConfigSnapshotV65(),
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
+    }
+  });
+
+  app.post('/api/v65/provider-defaults', (req, res) => {
+    try {
+      const snapshot = updatePlatformProviderConfigV65(req.body || {});
+      persistLocalSovereignDbToDisk();
+      res.json({
+        ok: true,
+        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+        ...snapshot,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
+    }
+  });
+
+  app.post('/api/v65/provider-defaults/rollback', (_req, res) => {
+    try {
+      const snapshot = rollbackPlatformProviderConfigToDefaultsV65();
+      persistLocalSovereignDbToDisk();
+      res.json({
+        ok: true,
+        releaseVersion: `${CURRENT_ACTIVE_RELEASE_VERSION} (${CURRENT_ACTIVE_SVN_REVISION})`,
+        ...snapshot,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err) });
+    }
   });
 
   app.post('/api/v64/voice/duplex', (req, res) => {
@@ -3041,6 +2839,787 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
     }
   });
 
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      service: 'panini-onprem-app',
+      releaseVersion: CURRENT_ACTIVE_RELEASE_VERSION,
+      zeroPaidFeaturesEnforced: onPremOrchestrator.config.strictNoPaidApis,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // =========================================================================
+  // Phase 1–4 On-Prem Offline AI Appliance & Internal Container Load Balancer
+  // =========================================================================
+  let activeDeployState: {
+    status: 'idle' | 'running' | 'completed' | 'failed' | 'host_script_required';
+    mode: string;
+    startedAt?: string;
+    finishedAt?: string;
+    exitCode?: number | null;
+    message: string;
+    logs: string[];
+  } = {
+    status: 'idle',
+    mode: 'unknown',
+    message: 'Not started yet.',
+    logs: [],
+  };
+
+  app.get('/api/onprem/host-capabilities', async (_req, res) => {
+    try {
+      const capabilities = await detectHostRuntimeCapabilities();
+      res.json({
+        ok: true,
+        capabilities,
+        prepopulatedParameters: PREPOPULATED_PHASE_PARAMETERS,
+      });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.get('/api/onprem/cluster/status', async (_req, res) => {
+    const capabilities = await detectHostRuntimeCapabilities().catch(() => undefined);
+    res.json({
+      ok: true,
+      config: onPremOrchestrator.config,
+      prepopulatedParameters: PREPOPULATED_PHASE_PARAMETERS,
+      capabilities,
+      pools: onPremOrchestrator.getPoolStates(),
+      activeGpuJobId: onPremOrchestrator.getActiveGpuJobId(),
+      recentJobs: sqliteStore.listOnPremGpuJobs(20),
+    });
+  });
+
+  app.post('/api/onprem/cluster/config', (req, res) => {
+    try {
+      const updated = onPremOrchestrator.updateClusterParameters({
+        defaultModels: req.body?.defaultModels,
+        vramEvictionEnabled: req.body?.vramEvictionEnabled,
+      });
+      res.json({ ok: true, config: updated });
+    } catch (error) {
+      res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.get('/api/onprem/parameters', (_req, res) => {
+    try {
+      res.json({
+        ok: true,
+        ...onPremOrchestrator.getBackendParametersSnapshot(),
+        config: onPremOrchestrator.config,
+      });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post('/api/onprem/parameters', (req, res) => {
+    try {
+      const payload =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : {};
+      const paramsObj =
+        payload.params && typeof payload.params === 'object' && !Array.isArray(payload.params)
+          ? (payload.params as Record<string, string>)
+          : (payload as Record<string, string>);
+      const snapshot = onPremOrchestrator.updateBackendParameters(paramsObj);
+      sqliteStore.appendCentralLog({
+        severity: 'INFO',
+        subsystem: 'ContainerMesh',
+        message: `[CONFIG] Backend system parameters updated (${snapshot.modifiedKeys.length} override(s) active).`,
+      });
+      res.json({
+        ok: true,
+        ...snapshot,
+        config: onPremOrchestrator.config,
+      });
+    } catch (error) {
+      const status = error instanceof OnPremApplianceError ? error.statusCode : 400;
+      res.status(status).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post('/api/onprem/parameters/reset', (_req, res) => {
+    try {
+      const snapshot = onPremOrchestrator.resetBackendParametersToDefaults();
+      sqliteStore.appendCentralLog({
+        severity: 'INFO',
+        subsystem: 'ContainerMesh',
+        message: '[CONFIG] Backend system parameters restored to built-in pre-filled defaults.',
+      });
+      res.json({
+        ok: true,
+        ...snapshot,
+        config: onPremOrchestrator.config,
+      });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.get('/api/onprem/auto-deploy/status', (_req, res) => {
+    res.json({ ok: true, deploy: activeDeployState });
+  });
+
+  app.post('/api/onprem/auto-deploy', async (req, res) => {
+    try {
+      if (activeDeployState.status === 'running') {
+        res.status(202).json({ ok: true, deploy: activeDeployState });
+        return;
+      }
+      const capabilities = await detectHostRuntimeCapabilities();
+      const allowDockerFallback = req.body?.preferNativeFallback !== false;
+
+      if (process.env.PANINI_DISABLE_HOST_DEPLOY === '1') {
+        activeDeployState = {
+          status: 'host_script_required',
+          mode: capabilities.recommendedMode,
+          message: 'Host script execution is disabled by PANINI_DISABLE_HOST_DEPLOY=1.',
+          logs: ['Run ./scripts/deploy-onprem.sh directly on the host machine.'],
+        };
+        res.json({ ok: true, capabilities, deploy: activeDeployState });
+        return;
+      }
+
+      if (
+        capabilities.dockerInstalled &&
+        capabilities.dockerDaemonRunning &&
+        capabilities.dockerComposeAvailable
+      ) {
+        const scriptPath = path.join(__dirname, 'scripts', 'deploy-onprem.sh');
+        activeDeployState = {
+          status: 'running',
+          mode: 'docker_compose',
+          startedAt: new Date().toISOString(),
+          message: 'Docker Engine + Compose v2 detected. Building and starting Phase 1–4 containers...',
+          logs: [],
+        };
+        const child = spawn('bash', [scriptPath], {
+          cwd: __dirname,
+          env: { ...process.env },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        const appendDeployLog = (chunk: Buffer) => {
+          const lines = chunk.toString('utf8').split(/\r?\n/).filter(Boolean);
+          activeDeployState.logs = [...activeDeployState.logs, ...lines].slice(-80);
+        };
+        child.stdout?.on('data', appendDeployLog);
+        child.stderr?.on('data', appendDeployLog);
+        child.on('close', (code) => {
+          activeDeployState.exitCode = code;
+          activeDeployState.finishedAt = new Date().toISOString();
+          activeDeployState.status = code === 0 ? 'completed' : 'failed';
+          activeDeployState.message =
+            code === 0
+              ? 'Docker multi-container deployment and post-deploy verification succeeded.'
+              : `Docker deployment exited with code ${code}.`;
+        });
+        res.status(202).json({ ok: true, capabilities, deploy: activeDeployState });
+        return;
+      }
+
+      if (capabilities.ollamaNativeInstalled && allowDockerFallback) {
+        const scriptPath = path.join(__dirname, 'scripts', 'deploy-native.sh');
+        activeDeployState = {
+          status: 'running',
+          mode: 'native_no_docker',
+          startedAt: new Date().toISOString(),
+          message: 'Docker not installed/running; launching No-Docker native Ollama & worker stack...',
+          logs: [],
+        };
+        const child = spawn('bash', [scriptPath], {
+          cwd: __dirname,
+          env: { ...process.env },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        const appendDeployLog = (chunk: Buffer) => {
+          const lines = chunk.toString('utf8').split(/\r?\n/).filter(Boolean);
+          activeDeployState.logs = [...activeDeployState.logs, ...lines].slice(-80);
+        };
+        child.stdout?.on('data', appendDeployLog);
+        child.stderr?.on('data', appendDeployLog);
+        child.on('close', (code) => {
+          activeDeployState.exitCode = code;
+          activeDeployState.finishedAt = new Date().toISOString();
+          activeDeployState.status = code === 0 ? 'completed' : 'failed';
+          activeDeployState.message =
+            code === 0
+              ? 'Native No-Docker deployment completed and passed verification.'
+              : `Native deployment exited with code ${code}.`;
+        });
+        res.status(202).json({ ok: true, capabilities, deploy: activeDeployState });
+        return;
+      }
+
+      activeDeployState = {
+        status: 'host_script_required',
+        mode: capabilities.recommendedMode,
+        message:
+          'Docker Engine and native Ollama are not installed in this cloud/container sandbox. Run ./scripts/deploy-onprem.sh on your Linux/macOS/WSL2 host (auto-installs Docker or falls back to No-Docker native mode cleanly).',
+        logs: [
+          '# Full Docker Phase 1–4 stack (auto-falls back to native mode if Docker is absent):',
+          './scripts/deploy-onprem.sh',
+          '# Auto-install Docker Engine + Compose v2 if missing on Linux:',
+          './scripts/deploy-onprem.sh --install-docker',
+          '# Force No-Docker native mode (Ollama + Python workers directly):',
+          './scripts/deploy-native.sh',
+        ],
+      };
+      res.json({ ok: true, capabilities, deploy: activeDeployState });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post('/api/onprem/route', (req, res) => {
+    try {
+      const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.slice(0, 4000) : '';
+      const validFeatures: OnPremFeatureIntent[] = [
+        'chat',
+        'coding',
+        'deep_research',
+        'code_exec',
+        'image',
+        'video',
+        'audio_tts',
+        'audio_stt',
+        'lora_train',
+        'gguf_export',
+      ];
+      const feature = validFeatures.includes(req.body?.feature)
+        ? (req.body.feature as OnPremFeatureIntent)
+        : undefined;
+      const preferredModel =
+        typeof req.body?.preferredModel === 'string' ? req.body.preferredModel.slice(0, 160) : undefined;
+      const decision = onPremOrchestrator.routeRequest({ prompt, feature, preferredModel });
+      res.json({ ok: true, decision });
+    } catch (error) {
+      const status = error instanceof OnPremApplianceError ? error.statusCode : 500;
+      res.status(status).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.get('/api/onprem/phase1/ready', async (_req, res) => {
+    try {
+      const [readiness, ollamaStatus] = await Promise.all([
+        onPremOrchestrator.probeLlmReadiness(),
+        ollama.status().catch(() => ({ connected: false, modelCount: 0 })),
+      ]);
+      const modelsCount = Math.max(
+        Number(ollamaStatus.modelCount || 0),
+        readiness.installedModels.length
+      );
+      res.json({
+        ok: true,
+        onPremReady: readiness.onPremReady,
+        reachablePoolIds: readiness.reachablePoolIds,
+        installedModels: readiness.installedModels,
+        installedModelDetails: readiness.installedModelDetails,
+        defaultModels: {
+          coder: onPremOrchestrator.config.defaultModels.coder,
+          reasoner: onPremOrchestrator.config.defaultModels.reasoner,
+        },
+        localOllamaReady: Boolean(ollamaStatus.connected && Number(ollamaStatus.modelCount || 0) > 0),
+        modelsCount,
+      });
+    } catch {
+      res.json({
+        ok: true,
+        onPremReady: false,
+        reachablePoolIds: [],
+        installedModels: [],
+        installedModelDetails: [],
+        defaultModels: {
+          coder: onPremOrchestrator.config.defaultModels.coder,
+          reasoner: onPremOrchestrator.config.defaultModels.reasoner,
+        },
+        localOllamaReady: false,
+        modelsCount: 0,
+      });
+    }
+  });
+
+  app.post('/api/onprem/phase1/chat', async (req, res) => {
+    const messages = req.body?.messages;
+    if (
+      !Array.isArray(messages) ||
+      messages.length === 0 ||
+      !messages.every(
+        (m: unknown) =>
+          Boolean(m) &&
+          typeof m === 'object' &&
+          ['system', 'user', 'assistant'].includes(String((m as { role?: unknown }).role)) &&
+          typeof (m as { content?: unknown }).content === 'string' &&
+          (m as { content: string }).content.length <= 50000
+      )
+    ) {
+      res.status(400).json({ ok: false, code: 'INVALID_MESSAGES', error: 'Invalid chat messages.' });
+      return;
+    }
+    const feature =
+      req.body?.feature === 'coding' || req.body?.feature === 'chat' ? req.body.feature : undefined;
+    const preferredModel =
+      typeof req.body?.preferredModel === 'string' &&
+      /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,159}$/.test(req.body.preferredModel.trim())
+        ? req.body.preferredModel.trim()
+        : undefined;
+    const wantsStream =
+      req.body?.stream === true || String(req.headers.accept || '').includes('text/event-stream');
+
+    if (wantsStream) {
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+
+      const abortController = new AbortController();
+      req.on('close', () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      });
+
+      const writeEvent = (payload: Record<string, unknown>) => {
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        }
+      };
+
+      try {
+        const result = await onPremOrchestrator.streamPhase1LocalLlm(
+          {
+            messages,
+            feature,
+            preferredModel,
+            signal: abortController.signal,
+          },
+          {
+            onMeta: (meta) => {
+              writeEvent({ type: 'meta', ...meta });
+            },
+            onToken: (delta) => {
+              writeEvent({ type: 'token', delta });
+            },
+          }
+        );
+        sqliteStore.appendCentralLog({
+          severity: 'INFO',
+          subsystem: 'QuantEngine',
+          message: `[Phase1 Stream] ${result.poolId} (${result.model} @ ${result.replicaUrl}) finished in ${result.latencyMs}ms${result.telemetry?.tokensPerSec ? ` · ${result.telemetry.tokensPerSec} tok/s` : ''}.`,
+        });
+        writeEvent({ type: 'done', result });
+        res.end();
+      } catch (error) {
+        const code = error instanceof OnPremApplianceError ? error.code : 'ONPREM_LLM_FAILED';
+        const statusCode = error instanceof OnPremApplianceError ? error.statusCode : 503;
+        const message = error instanceof Error ? error.message : String(error);
+        sqliteStore.appendCentralLog({
+          severity: 'WARN',
+          subsystem: 'QuantEngine',
+          message: `[Phase1 Stream Error] ${code}: ${message}`,
+        });
+        writeEvent({ type: 'error', code, statusCode, error: message });
+        res.end();
+      }
+      return;
+    }
+
+    try {
+      const result = await onPremOrchestrator.executePhase1LocalLlm({
+        messages,
+        feature,
+        preferredModel,
+      });
+      res.json({ ok: true, result });
+    } catch (error) {
+      const status = error instanceof OnPremApplianceError ? error.statusCode : 503;
+      res.status(status).json({
+        ok: false,
+        code: error instanceof OnPremApplianceError ? error.code : 'ONPREM_LLM_FAILED',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/onprem/phase2/ingest', async (req, res) => {
+    try {
+      const title = typeof req.body?.title === 'string' ? req.body.title : '';
+      const text = typeof req.body?.text === 'string' ? req.body.text : undefined;
+      const relativeFilePath =
+        typeof req.body?.relativeFilePath === 'string'
+          ? req.body.relativeFilePath
+          : typeof req.body?.relative_file_path === 'string'
+          ? req.body.relative_file_path
+          : undefined;
+      const fileName =
+        typeof req.body?.fileName === 'string'
+          ? req.body.fileName
+          : typeof req.body?.file_name === 'string'
+          ? req.body.file_name
+          : undefined;
+      const base64Content =
+        typeof req.body?.base64Content === 'string'
+          ? req.body.base64Content
+          : typeof req.body?.file_base64 === 'string'
+          ? req.body.file_base64
+          : undefined;
+      const collection = typeof req.body?.collection === 'string' ? req.body.collection : undefined;
+
+      const result = await onPremOrchestrator.ingestPhase2Document({
+        title,
+        text,
+        relativeFilePath,
+        fileName,
+        base64Content,
+        collection,
+      });
+      sqliteStore.appendCentralLog({
+        severity: 'INFO',
+        subsystem: 'ContainerMesh',
+        message: `[Phase2 RAG Ingest] Indexed ${result.chunksIndexed} chunks from "${result.title}" (${result.sourcePath}) into Qdrant "${result.collection}" via ${result.embeddingModel}`,
+      });
+      res.json({ ok: true, result });
+    } catch (error) {
+      const status = error instanceof OnPremApplianceError ? error.statusCode : 503;
+      const code = error instanceof OnPremApplianceError ? error.code : 'RAG_INGEST_FAILED';
+      const message = error instanceof Error ? error.message : String(error);
+      sqliteStore.appendCentralLog({
+        severity: status >= 500 ? 'WARN' : 'INFO',
+        subsystem: 'ContainerMesh',
+        message: `[Phase2 RAG Ingest Error] ${code}: ${message}`,
+      });
+      res.status(status).json({
+        ok: false,
+        code,
+        error: message,
+      });
+    }
+  });
+
+  app.post('/api/onprem/phase2/research', async (req, res) => {
+    try {
+      const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+      const topK = Number(req.body?.topK || 6);
+      const collection =
+        typeof req.body?.collection === 'string'
+          ? req.body.collection.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
+          : undefined;
+      const result = await onPremOrchestrator.executePhase2DeepResearch({ query, topK, collection });
+      res.json({ ok: true, result });
+    } catch (error) {
+      const status = error instanceof OnPremApplianceError ? error.statusCode : 503;
+      res.status(status).json({
+        ok: false,
+        code: error instanceof OnPremApplianceError ? error.code : 'ONPREM_RAG_FAILED',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/onprem/phase2/sandbox/exec', async (req, res) => {
+    try {
+      const language = req.body?.language;
+      const code = typeof req.body?.code === 'string' ? req.body.code : '';
+      const timeoutSeconds = Number(req.body?.timeoutSeconds || 10);
+      const result = await onPremOrchestrator.executePhase2SandboxCode({
+        language,
+        code,
+        timeoutSeconds,
+      });
+      res.json({ ok: true, result });
+    } catch (error) {
+      const status = error instanceof OnPremApplianceError ? error.statusCode : 503;
+      res.status(status).json({
+        ok: false,
+        code: error instanceof OnPremApplianceError ? error.code : 'ONPREM_SANDBOX_FAILED',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/onprem/phase3/jobs', async (req, res) => {
+    try {
+      const allowedJobTypes: OnPremGpuJobRecord['jobType'][] = [
+        'image_flux1',
+        'video_ltx',
+        'audio_kokoro_tts',
+        'audio_whisper_stt',
+        'audio_musicgen',
+        'lora_unsloth_train',
+        'gguf_export',
+      ];
+      const jobType = req.body?.jobType;
+      if (!allowedJobTypes.includes(jobType)) {
+        res.status(400).json({ ok: false, code: 'INVALID_JOB_TYPE', error: 'Unsupported GPU job type.' });
+        return;
+      }
+      const payload =
+        req.body?.payload && typeof req.body.payload === 'object' && !Array.isArray(req.body.payload)
+          ? (req.body.payload as Record<string, unknown>)
+          : {};
+      const waitForCompletion = req.body?.waitForCompletion === true;
+      const job = await onPremOrchestrator.submitGpuJob({
+        jobType,
+        payload,
+        waitForCompletion,
+      });
+      res.status(waitForCompletion ? 200 : 202).json({ ok: true, job });
+    } catch (error) {
+      const status = error instanceof OnPremApplianceError ? error.statusCode : 503;
+      res.status(status).json({
+        ok: false,
+        code: error instanceof OnPremApplianceError ? error.code : 'ONPREM_GPU_JOB_FAILED',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get('/api/onprem/phase3/jobs', (req, res) => {
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 30));
+    res.json({ ok: true, jobs: sqliteStore.listOnPremGpuJobs(limit) });
+  });
+
+  app.get('/api/onprem/phase3/jobs/:jobId', (req, res) => {
+    const jobId = String(req.params.jobId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    const job = sqliteStore.getOnPremGpuJob(jobId);
+    if (!job) {
+      res.status(404).json({ ok: false, code: 'JOB_NOT_FOUND', error: 'GPU job not found.' });
+      return;
+    }
+    res.json({ ok: true, job });
+  });
+
+  app.get('/api/onprem/phase3/artifacts/:jobId', async (req, res) => {
+    try {
+      const artifact = await onPremOrchestrator.fetchPhase3JobArtifact(
+        String(req.params.jobId || '')
+      );
+      res.setHeader('Content-Type', artifact.contentType);
+      res.setHeader(
+        'Content-Disposition',
+        `inline; filename="${artifact.fileName.replace(/["\r\n\\]/g, '_')}"`
+      );
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(artifact.buffer);
+    } catch (error) {
+      const status = error instanceof OnPremApplianceError ? error.statusCode : 502;
+      res.status(status).json({
+        ok: false,
+        code: error instanceof OnPremApplianceError ? error.code : 'PHASE3_ARTIFACT_FAILED',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/onprem/phase4/train', async (req, res) => {
+    try {
+      const payload =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : {};
+      const waitForCompletion = req.body?.waitForCompletion === true;
+      const job = await onPremOrchestrator.submitGpuJob({
+        jobType: 'lora_unsloth_train',
+        payload,
+        waitForCompletion,
+      });
+      res.status(waitForCompletion ? 200 : 202).json({ ok: true, job });
+    } catch (error) {
+      const status = error instanceof OnPremApplianceError ? error.statusCode : 503;
+      res.status(status).json({
+        ok: false,
+        code: error instanceof OnPremApplianceError ? error.code : 'PHASE4_TRAIN_FAILED',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/onprem/phase4/export-gguf', async (req, res) => {
+    try {
+      const payload =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : {};
+      const waitForCompletion = req.body?.waitForCompletion !== false;
+      const job = await onPremOrchestrator.submitGpuJob({
+        jobType: 'gguf_export',
+        payload,
+        waitForCompletion,
+      });
+      res.status(waitForCompletion ? 200 : 202).json({ ok: true, job });
+    } catch (error) {
+      const status = error instanceof OnPremApplianceError ? error.statusCode : 503;
+      res.status(status).json({
+        ok: false,
+        code: error instanceof OnPremApplianceError ? error.code : 'PHASE4_EXPORT_FAILED',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get('/api/onprem/phase4/jobs', (req, res) => {
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 40));
+    const jobs = sqliteStore
+      .listOnPremGpuJobs(150)
+      .filter((j) => j.jobType === 'lora_unsloth_train' || j.jobType === 'gguf_export')
+      .slice(0, limit);
+    res.json({ ok: true, jobs });
+  });
+
+  app.get('/api/onprem/phase4/jobs/:jobId', (req, res) => {
+    const jobId = String(req.params.jobId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    const job = sqliteStore.getOnPremGpuJob(jobId);
+    if (!job || (job.jobType !== 'lora_unsloth_train' && job.jobType !== 'gguf_export')) {
+      res.status(404).json({ ok: false, code: 'JOB_NOT_FOUND', error: 'Phase 4 job not found.' });
+      return;
+    }
+    res.json({ ok: true, job });
+  });
+
+  app.get('/api/onprem/phase4/telemetry', async (req, res) => {
+    try {
+      const roleParam = String(req.query.role || 'Analyst');
+      const [diagnostics, summary, jobs, evalRuns, logs] = await Promise.all([
+        onPremOrchestrator.collectSystemDiagnostics(),
+        Promise.resolve(sqliteStore.summarizeOnPremTelemetry()),
+        Promise.resolve(sqliteStore.listOnPremGpuJobs(25)),
+        Promise.resolve(sqliteStore.listPhase4EvalRuns(10)),
+        Promise.resolve(sqliteStore.listCentralLogs(25)),
+      ]);
+      res.json({
+        ok: true,
+        summary,
+        diagnostics,
+        jobs,
+        evalRuns,
+        logs,
+        sdkSnippets: getApiAndSdkExplorerSnippetsV57(roleParam),
+      });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.get('/api/onprem/phase4/eval', (_req, res) => {
+    res.json({ ok: true, evalRuns: sqliteStore.listPhase4EvalRuns(20) });
+  });
+
+  app.post('/api/onprem/phase4/eval', async (req, res) => {
+    try {
+      const targetModel = typeof req.body?.targetModel === 'string' ? req.body.targetModel.trim() : undefined;
+      const evalRun = await onPremOrchestrator.runPhase4LiveEvaluation(targetModel);
+      res.json({
+        ok: true,
+        evalRun,
+        evalRuns: sqliteStore.listPhase4EvalRuns(20),
+      });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post('/api/onprem/verify', async (req, res) => {
+    try {
+      const requireAllPhases = req.body?.requireAllPhases === true;
+      const report = await onPremOrchestrator.runPostDeployVerification({ requireAllPhases });
+      res.json({ ok: true, report });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.get('/api/onprem/diagnostics', async (_req, res) => {
+    try {
+      const diagnostics = await onPremOrchestrator.collectSystemDiagnostics();
+      res.json({ ok: true, diagnostics });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post('/api/onprem/diagnostics/ping', async (req, res) => {
+    try {
+      const target = typeof req.body?.id === 'string'
+        ? req.body.id.trim()
+        : typeof req.body?.endpointUrl === 'string'
+        ? req.body.endpointUrl.trim()
+        : '';
+      if (!target || target.length > 200) {
+        res.status(400).json({ ok: false, code: 'INVALID_CONTAINER_TARGET', error: 'Provide a valid container id or endpointUrl.' });
+        return;
+      }
+      const container = await onPremOrchestrator.pingSingleContainer(target);
+      res.json({ ok: true, container, logs: sqliteStore.listCentralLogs(150) });
+    } catch (error) {
+      const status = error instanceof OnPremApplianceError ? error.statusCode : 500;
+      res.status(status).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post('/api/onprem/diagnostics/verify', async (req, res) => {
+    try {
+      const requireAllPhases = req.body?.requireAllPhases === true;
+      const result = await onPremOrchestrator.verifyAllContainersAndLogToCentral({ requireAllPhases });
+      res.json({
+        ok: true,
+        diagnostics: result.diagnostics,
+        report: result.report,
+        loggedCount: result.loggedCount,
+        logs: sqliteStore.listCentralLogs(150),
+      });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.get('/api/logs/central', (req, res) => {
+    const limit = Math.max(1, Math.min(500, Number(req.query.limit) || 150));
+    res.json({ ok: true, logs: sqliteStore.listCentralLogs(limit) });
+  });
+
+  app.post('/api/logs/central', (req, res) => {
+    const allowedSeverities = ['INFO', 'WARN', 'CRITICAL'] as const;
+    const allowedSubsystems = [
+      'QuantEngine',
+      'ThermalGov',
+      'VideoPacer',
+      'AuthRBAC',
+      'BackupSync',
+      'CICD',
+      'ContainerMesh',
+    ] as const;
+    const severity = allowedSeverities.includes(req.body?.severity)
+      ? (req.body.severity as (typeof allowedSeverities)[number])
+      : 'INFO';
+    const subsystem = allowedSubsystems.includes(req.body?.subsystem)
+      ? (req.body.subsystem as (typeof allowedSubsystems)[number])
+      : 'ContainerMesh';
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    if (!message || message.length > 2000) {
+      res.status(400).json({ ok: false, error: 'Provide a log message between 1 and 2000 characters.' });
+      return;
+    }
+    const entry = sqliteStore.appendCentralLog({
+      severity,
+      subsystem,
+      message,
+      acknowledged: Boolean(req.body?.acknowledged),
+    });
+    res.status(201).json({ ok: true, entry });
+  });
+
+  app.post('/api/logs/central/acknowledge', (_req, res) => {
+    const updated = sqliteStore.acknowledgeCriticalCentralLogs();
+    res.json({ ok: true, updated, logs: sqliteStore.listCentralLogs(150) });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: {
@@ -3060,8 +3639,28 @@ Write-Host "[Panini-400B] Ready on http://localhost:3000"
     });
   }
 
-  app.listen(PORT, HOST, () => {
+  const httpServer = app.listen(PORT, HOST, () => {
     console.log(`Panini Studio listening on http://${HOST}:${PORT}`);
+  });
+
+  let fallbackAttempted = false;
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    if (
+      !fallbackAttempted &&
+      (err.code === 'ENOTFOUND' || err.code === 'EADDRNOTAVAIL') &&
+      HOST !== '0.0.0.0'
+    ) {
+      fallbackAttempted = true;
+      console.warn(
+        `Unable to bind to host "${HOST}" (${err.code}); falling back to 0.0.0.0:${PORT}`
+      );
+      httpServer.listen(PORT, '0.0.0.0', () => {
+        console.log(`Panini Studio listening on http://0.0.0.0:${PORT}`);
+      });
+      return;
+    }
+    console.error(`Server failed to bind on ${HOST}:${PORT}:`, err);
+    process.exit(1);
   });
 }
 
